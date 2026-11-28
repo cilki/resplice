@@ -67,7 +67,11 @@ data, or call libc. `resplice` resolves those relocations recursively:
   binary whose program-header table had to be moved, though: binutils expects
   that table at the start of its segment, not behind the injected code.
 - Calls to symbols the target already **defines or imports** (e.g. a libc
-  function reachable through the PLT) bind to the target's own addresses. Two
+  function reachable through the PLT) bind to the target's own addresses. A
+  function the target imports without a PLT stub has no address there: a
+  target built with `-fno-plt` calls its imports through the GOT, and only has
+  a GOT slot for each. On aarch64 and x86-64 a call to one goes through a stub
+  in the injected segment that jumps to whatever that slot holds. Two
   kinds of definition are reported rather than bound, because their `st_value`
   is not an address: an ifunc (`STT_GNU_IFUNC`), which carries its resolver, and
   a thread-local (`STT_TLS`), which carries an offset into the TLS block. A

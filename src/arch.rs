@@ -177,6 +177,63 @@ pub fn relax_got(
     }
 }
 
+/// Whether a relocation of this type sits on a call or a jump, which needs
+/// nothing of its symbol but somewhere to branch to. That is what lets one be
+/// pointed at an [`import_stub`] instead of at the function itself.
+///
+/// Only the types an instruction that can do nothing else carries: x86-64's
+/// `PC32` is also what a `lea` of a symbol's address has, so it is not one.
+pub fn is_branch(arch: Architecture, r_type: RelocationType) -> bool {
+    match arch {
+        Architecture::X86_64 => r_type == R_X86_64_PLT32,
+        Architecture::Arm64 => matches!(r_type, R_AARCH64_CALL26 | R_AARCH64_JUMP26),
+        _ => false,
+    }
+}
+
+/// Machine code, to be placed at `stub_va`, that jumps to whatever address the
+/// GOT slot at `slot` holds once the target is loaded: the body of a PLT
+/// entry, for a function the target imports without having one. `None` on an
+/// architecture there is no stub for.
+///
+/// The slot is addressed PC-relatively, so the stub is position-independent,
+/// and it is encoded by the relocations a compiler would have put on the same
+/// instructions, which is where its reach checks come from.
+///
+/// - aarch64: `adrp x16, slot; ldr x16, [x16, :lo12:slot]; br x16`. `x16` is
+///   the scratch register the ABI lets a veneer overwrite between a call and
+///   its callee, and a `br` through it is one a `bti c` landing pad accepts.
+/// - x86-64: `jmp [rip + slot]`.
+pub fn import_stub(
+    arch: Architecture,
+    endian: Endian,
+    stub_va: u64,
+    slot: u64,
+) -> Result<Option<Vec<u8>>> {
+    // (instruction bytes, then each field as (relocation, offset, addend))
+    let (mut code, fields): (Vec<u8>, &[(RelocationType, usize, i64)]) = match arch {
+        Architecture::Arm64 => {
+            let mut code = vec![0u8; 12];
+            for (i, insn) in [0x9000_0010u32, 0xf940_0210, 0xd61f_0200].into_iter().enumerate() {
+                endian.write_uint(&mut code, i * 4, 4, insn as u64);
+            }
+            (
+                code,
+                &[(R_AARCH64_ADR_GOT_PAGE, 0, 0), (R_AARCH64_LD64_GOT_LO12_NC, 4, 0)],
+            )
+        }
+        // The displacement is from the end of the instruction, four bytes
+        // past its field.
+        Architecture::X86_64 => (vec![0xff, 0x25, 0, 0, 0, 0], &[(R_X86_64_GOTPCREL, 2, -4)]),
+        _ => return Ok(None),
+    };
+    for &(r_type, off, addend) in fields {
+        let p = stub_va + off as u64;
+        apply(arch, endian, r_type, &mut code, off, 0, addend, p, Some(slot), false, None)?;
+    }
+    Ok(Some(code))
+}
+
 /// Whether the field this relocation writes holds an absolute address, as
 /// opposed to a displacement (or a slice of one) that a uniform shift of the
 /// whole image leaves unchanged.

@@ -138,6 +138,11 @@ impl TargetSymbols<'_> {
         self.got.get(name).copied()
     }
 
+    /// Whether the target has a GOT slot of its own for any name asked about.
+    pub fn has_got_slots(&self) -> bool {
+        !self.got.is_empty()
+    }
+
     /// What the target offers for `name`: its address, `None` when the target
     /// neither defines nor imports it, or an error when what it defines is not
     /// something a reference can be pointed at (see [`Binding`]).
