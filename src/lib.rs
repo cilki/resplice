@@ -1029,6 +1029,12 @@ impl Binary {
     ///   gets the segment-level check of [`translate`](Self::translate) alone.
     ///   Bytes that no section claims (alignment padding between `.text` and
     ///   `.fini`, say) are left writable.
+    /// - A code splice may not cover the entry of a function other than at
+    ///   its own `begin` -- see [`function_entry_within`](Self::function_entry_within).
+    ///   A range running past the end of one function into the next was
+    ///   reported as applied, and every call to the second one then jumped
+    ///   into the middle of the replacement. This needs a symbol table, so a
+    ///   stripped target gets no such check.
     fn refuse_overwriting(
         &self,
         shdrs: &[Shdr],
@@ -1092,7 +1098,64 @@ impl Binary {
                 sh.sh_addr
             );
         }
+
+        if let Some((name, entry)) = self.function_entry_within(shdrs, va, end) {
+            bail!(
+                "code splice {va:#x}..{end:#x} covers the entry of `{name}` at {entry:#x}, \
+                 which is not where the range begins: the target calls `{name}` at \
+                 {entry:#x}, so those calls would land in the middle of the replacement. \
+                 Check that `begin`/`end` span a single function -- end the range at \
+                 {entry:#x} and give `{name}` a #[Splice] of its own if it needs replacing \
+                 too"
+            );
+        }
         Ok(())
+    }
+
+    /// The lowest function symbol (`STT_FUNC`) of the target's symbol tables
+    /// whose address lies strictly inside `(va, end)`, by name and address.
+    ///
+    /// A code splice replaces `[va, end)` with a function entered at `va`, so a
+    /// function the target enters anywhere else in that range -- the next one
+    /// along, swallowed by an `end` read off the wrong line of a disassembly --
+    /// is gone, and its callers jump into whatever instruction of the
+    /// replacement (or of its NOP fill) now sits there. Only `STT_FUNC` counts:
+    /// mapping symbols (`$x`, `$a`, `$d`) and local labels are `STT_NOTYPE`,
+    /// and an alias of the function being replaced sits at `va` itself.
+    fn function_entry_within(&self, shdrs: &[Shdr], va: u64, end: u64) -> Option<(String, u64)> {
+        use goblin::elf::section_header::{SHN_UNDEF, SHT_DYNSYM, SHT_SYMTAB};
+        use goblin::elf::sym::STT_FUNC;
+        let c = self.class();
+        // A Thumb function's address carries the mode in its low bit.
+        let addr_mask = if self.arch == Architecture::Arm { !1 } else { !0 };
+        let mut found: Option<(String, u64)> = None;
+        for sh in shdrs.iter().filter(|sh| matches!(sh.sh_type, SHT_SYMTAB | SHT_DYNSYM)) {
+            let (Some(table), Some(strtab)) =
+                (self.section_bytes(sh), self.section_bytes_at(shdrs, sh.sh_link as usize))
+            else {
+                continue;
+            };
+            let stride = (sh.sh_entsize as usize).max(c.symsize);
+            for entry in (0..).map_while(|i| {
+                let at = i * stride;
+                table.get(at..at.checked_add(c.symsize)?)
+            }) {
+                if entry[c.st_info] & 0xf != STT_FUNC
+                    || self.endian.read_uint(entry, c.st_shndx, 2) as u32 == SHN_UNDEF
+                {
+                    continue;
+                }
+                let addr = self.endian.read_uint(entry, c.st_value, c.word) & addr_mask;
+                if addr <= va || addr >= end || found.as_ref().is_some_and(|f| f.1 <= addr) {
+                    continue;
+                }
+                let name = strtab_str(strtab, self.endian.read_uint(entry, 0, 4) as usize)
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or("<unnamed>");
+                found = Some((name.to_string(), addr));
+            }
+        }
+        found
     }
 
     /// [`va_range_to_offset`](Self::va_range_to_offset) against an
@@ -3118,6 +3181,47 @@ mod tests {
         let (got_arch, got_endian) = Binary::detect_arch(&d).expect("crafted target must parse");
         assert_eq!((got_arch, got_endian), (arch, endian));
         Binary::new(d, arch, endian)
+    }
+
+    /// A code splice whose range runs into the next function is refused by
+    /// naming that function; one that spans exactly its own function is not.
+    ///
+    /// On an aarch64 PIE with `sq` at 0x824..0x838 and `f` right after it, a
+    /// splice of 0x830..0x83c was reported as applied, and the patched binary
+    /// died silently: `main`'s call to `f` landed on the replacement's second
+    /// instruction.
+    #[test]
+    fn a_code_splice_may_not_cover_another_functions_entry() {
+        use goblin::elf::sym::{STT_FUNC, STT_NOTYPE, STT_OBJECT};
+        let bin = craft_with_symtab(&[
+            ("sq", STT_FUNC, 0x40_1100),
+            ("sq_alias", STT_FUNC, 0x40_1100),
+            ("label", STT_NOTYPE, 0x40_1108),
+            ("table", STT_OBJECT, 0x40_110c),
+            ("f", STT_FUNC, 0x40_1114),
+            ("g", STT_FUNC, 0x40_1130),
+        ]);
+        let shdrs = bin.section_headers().unwrap();
+        let within = |va, end| bin.function_entry_within(&shdrs, va, end);
+
+        // `sq` exactly, aliases and non-function symbols included: fine.
+        assert_eq!(within(0x40_1100, 0x40_1114), None);
+        // Ending at, or starting on, a function's entry is not covering it.
+        assert_eq!(within(0x40_1114, 0x40_1130), None);
+        // Running past the end of `sq` swallows `f`'s entry...
+        assert_eq!(within(0x40_1110, 0x40_1118), Some(("f".into(), 0x40_1114)));
+        // ...and the first entry covered is the one named.
+        assert_eq!(within(0x40_1100, 0x40_1140), Some(("f".into(), 0x40_1114)));
+
+        // Thumb function symbols carry the mode in bit 0, which is not part of
+        // the address: 0x401115 is the function at 0x401114.
+        let arm = craft_elf(Architecture::Arm, Endian::Little, &[("t", STT_FUNC, 0x40_1115)], &[]);
+        let shdrs = arm.section_headers().unwrap();
+        assert_eq!(arm.function_entry_within(&shdrs, 0x40_1114, 0x40_1120), None);
+        assert_eq!(
+            arm.function_entry_within(&shdrs, 0x40_1100, 0x40_1118),
+            Some(("t".into(), 0x40_1114))
+        );
     }
 
     /// [`craft_elf`] for the ELF64 LE target most of these tests want, with no

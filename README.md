@@ -315,6 +315,17 @@ error: splice 0x9b8..0x9c8: code splice 0x9b8..0x9c8 overlaps `.rodata` at
 0x9b8..0x9e4, which is not code: [...]
 ```
 
+A `fn` splice also has to stay within one function. When the target has a
+symbol table, a range that covers the entry of another function anywhere past
+its `begin` (an `end` beyond the first instruction of the *next* function, say)
+is refused, since every call to that function would land in the middle of the
+replacement:
+
+```
+error: splice 0x830..0x83c: code splice 0x830..0x83c covers the entry of `f` at
+0x838, which is not where the range begins: [...]
+```
+
 And no splice, `fn` or `static`, may overwrite the ELF header or the
 program-header table, which the first segment usually maps too; the loader
 needs both to load the patched binary at all.
