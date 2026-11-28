@@ -323,6 +323,50 @@ testSplicePositionIndependentTarget() {
 	[ "$("$fixture/prog.patched")" = "6108" ]
 }
 
+## A call to a function the target imports *without* a PLT stub.
+##
+## A target built with `-fno-plt` calls what it imports through the GOT, so the
+## linker gives it no PLT entry for any of them: all the target has of
+## `dep_twice` is the GOT slot the loader fills in, and there is no address in
+## it to bind a call to. That call was refused as a symbol the target "neither
+## defines nor imports". It has to reach the import through that slot instead:
+## directly, where rustc compiled the call as one through the GOT (x86-64), and
+## through a stub in the injected segment where it compiled a plain `bl`
+## (aarch64).
+##
+## The import comes from a library built here rather than from libc, whose
+## headers turn a call to nearly anything into a call to something else
+## (`__isoc23_strtol`, `__printf_chk`) or into no call at all.
+testSpliceCallsAnImportTheTargetHasNoPltStubFor() {
+	newFixture
+	writeComputeAsm 96
+	printf '%s\n' 'int dep_twice(int x){ return x * 2; }' > "$fixture/dep.c"
+	cc -shared -fPIC -O2 -o "$fixture/libdep.so" "$fixture/dep.c"
+	printf '%s\n' '#include <stdio.h>' 'int compute(void);' 'int dep_twice(int x);' \
+		'int main(int argc, char **argv){ (void)argv; printf("%d\n", compute()); return dep_twice(argc) == 0; }' > "$fixture/prog.c"
+	# `$ORIGIN` is for the loader to expand, not the shell.
+	buildPieTarget -fno-plt "$fixture/compute.s" -L"$fixture" -ldep '-Wl,-rpath,$ORIGIN'
+	# Guard the premise: the target imports `dep_twice`, and only through a
+	# GOT slot. With a PLT stub for it this case would pass without the fix.
+	readelf -rW "$fixture/prog" | grep -q 'GLOB_DAT.* dep_twice'
+	! readelf -rW "$fixture/prog" | grep -q 'JUMP_SLO.* dep_twice'
+
+	[ "$("$fixture/prog")" = "41" ]
+
+	symRange compute
+
+	{
+		printf 'use resplice_macros::Splice;\n'
+		printf 'unsafe extern "C" { fn dep_twice(x: i32) -> i32; }\n'
+		printf '#[Splice(begin = %d, end = %d)]\n' "$va" "$end"
+		printf 'pub extern "C" fn compute() -> i32 { unsafe { dep_twice(617) } }\n'
+	} > "$fixture/src/lib.rs"
+	buildFixture
+
+	applySplices
+	[ "$("$fixture/prog.patched")" = "1234" ]
+}
+
 ## The one kind of reference a position-independent target cannot take: an
 ## absolute address.
 ##

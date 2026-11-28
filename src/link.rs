@@ -1879,6 +1879,56 @@ fn link_objects<'d>(
         }
     }
 
+    // A function the target imports without a PLT stub -- one built with
+    // `-fno-plt`, whose own calls are indirect through the GOT -- has no
+    // address in the target for a call to be bound to: all there is of it is
+    // the GOT slot the loader fills in. So a call or jump to one goes through
+    // a stub laid into the injected segment, which jumps to whatever that slot
+    // holds, exactly as the PLT entry the target lacks would have. One stub
+    // per name, whichever members of the rlib call it.
+    //
+    // Without this the call was refused as a symbol the target "neither
+    // defines nor imports", about a function `nm -D` lists as imported.
+    //
+    // The relocations are only walked when the target has a slot for some
+    // name the rlib leaves undefined, which is rare.
+    let mut stubs: HashMap<&str, u64> = HashMap::new();
+    if target_syms.has_got_slots() {
+        for si in included() {
+            for r in &rels[secs[si].relocs.clone()] {
+                if !arch::is_branch(arch, r.r_type) {
+                    continue;
+                }
+                let s = &syms[r.sym];
+                if !s.undefined || stubs.contains_key(s.name) {
+                    continue;
+                }
+                let Some(slot) = target_syms.got_slot(s.name) else {
+                    continue;
+                };
+                // A name the target also offers an address for is called
+                // there, and one it defines as something that cannot be
+                // called is left for `resolve` to refuse.
+                if !matches!(target_syms.resolve(s.name), Ok(None)) {
+                    continue;
+                }
+                pad_to(blob, arch.insn_align())?;
+                let va = base + blob.len() as u64;
+                let stub = arch::import_stub(arch, endian, va, slot).with_context(|| {
+                    format!(
+                        "call stub for {:?}, which the target imports through the GOT \
+                         slot at {slot:#x}",
+                        s.name
+                    )
+                })?;
+                if let Some(stub) = stub {
+                    blob.extend_from_slice(&stub);
+                    stubs.insert(s.name, va);
+                }
+            }
+        }
+    }
+
     // Resolve a symbol index to its final virtual address.
     let resolve = |sym: SymId| -> Result<u64> {
         let s = syms
@@ -1923,7 +1973,21 @@ fn link_objects<'d>(
             }
             Ok(base_va + s.value)
         } else if s.undefined {
-            target_syms.resolve(s.name)?.ok_or_else(|| {
+            let bound = target_syms.resolve(s.name)?;
+            bound.or_else(|| stubs.get(s.name).copied()).ok_or_else(|| {
+                if let Some(slot) = target_syms.got_slot(s.name) {
+                    return anyhow!(
+                        "unresolved external symbol {name:?}: the target imports it only \
+                         through the GOT slot at {slot:#x}, with no PLT stub to call it at \
+                         (a target built with `-fno-plt`) and no definition, so it has no \
+                         address in the target. resplice reaches such an import through a \
+                         call stub of its own, which it builds for a call or a jump on \
+                         aarch64 and x86-64 only; this reference is something else, or on \
+                         another architecture. Define {name:?} in the replacement crate, \
+                         or use a function the target defines or has a PLT stub for",
+                        name = s.name,
+                    );
+                }
                 if let Some(what) = compiler_libcall(s.name) {
                     return anyhow!(
                         "unresolved external symbol {name:?}: no member of the rlib \
@@ -3122,16 +3186,30 @@ mod tests {
     /// Link a single splice that calls `callee`, which neither the rlib nor
     /// the crafted target defines, and return the error.
     fn unresolved_call_err(tag: &str, callee: &str) -> String {
+        link_err(tag, &build_rlib_call(false, callee, object::elf::R_X86_64_PLT32))
+    }
+
+    /// An rlib whose splice is a call to `callee` and a return, `callee` being
+    /// left undefined for the target to provide: `call rel32; ret` with
+    /// `r_type` on the call's field, or `bl; ret` (`R_AARCH64_CALL26`) for
+    /// `aarch64`.
+    fn build_rlib_call(aarch64: bool, callee: &str, r_type: RelocationType) -> Vec<u8> {
         use object::write::{Object, Relocation, Symbol, SymbolSection as WSection};
         use object::{
             Architecture, BinaryFormat, Endianness, RelocationFlags, SectionKind, SymbolFlags,
             SymbolKind, SymbolScope,
         };
 
-        let mut obj = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+        // (architecture, code, offset of the call's field, addend)
+        let (arch, code, offset, addend): (_, &[u8], _, _) = if aarch64 {
+            (Architecture::Aarch64, &[0, 0, 0, 0x94, 0xc0, 0x03, 0x5f, 0xd6], 0, 0)
+        } else {
+            (Architecture::X86_64, &[0xe8, 0, 0, 0, 0, 0xc3], 1, -4)
+        };
+        let mut obj = Object::new(BinaryFormat::Elf, arch, Endianness::Little);
         let name = format!(".rspl.{SPLICE_VA:x}.{:x}", SPLICE_VA + 0x20).into_bytes();
         let rspl = obj.add_section(vec![], name, SectionKind::Text);
-        obj.append_section_data(rspl, &SPLICE_CODE, 16);
+        obj.append_section_data(rspl, code, 16);
         let symbol = obj.add_symbol(Symbol {
             name: callee.as_bytes().to_vec(),
             value: 0,
@@ -3145,17 +3223,14 @@ mod tests {
         obj.add_relocation(
             rspl,
             Relocation {
-                offset: 1,
+                offset,
                 symbol,
-                addend: -4,
-                flags: RelocationFlags::Elf {
-                    r_type: object::elf::R_X86_64_PLT32,
-                },
+                addend,
+                flags: RelocationFlags::Elf { r_type },
             },
         )
         .unwrap();
-
-        link_err(tag, &ar_wrap("splice.o", &obj.write().unwrap()))
+        ar_wrap("splice.o", &obj.write().unwrap())
     }
 
     /// The crafted x86-64 target with its `e_machine` field changed to
@@ -3800,7 +3875,7 @@ mod tests {
     const TARGET_GOT_SLOT: u64 = TARGET_BASE + 0x1800;
 
     /// `target` with a `.dynsym` naming `name` and a `.rela.dyn` holding one
-    /// `R_X86_64_GLOB_DAT` against it at [`TARGET_GOT_SLOT`]: a GOT slot of
+    /// `GLOB_DAT` relocation against it at [`TARGET_GOT_SLOT`]: a GOT slot of
     /// the target's own, the way a shared library has one for each global it
     /// reaches through its GOT. `defined` is the symbol's `st_value` when the
     /// target defines it as well, and `None` when it only imports it.
@@ -3823,9 +3898,14 @@ mod tests {
             w16(&mut dynsym, 24 + 6, 1); // any defined section
             w64(&mut dynsym, 24 + 8, value);
         }
+        // `e_machine` says which architecture's `GLOB_DAT` it is.
+        let glob_dat = match d[0x12] {
+            183 => object::elf::R_AARCH64_GLOB_DAT,
+            _ => object::elf::R_X86_64_GLOB_DAT,
+        };
         let mut rela = vec![0u8; 24];
         w64(&mut rela, 0, TARGET_GOT_SLOT);
-        w64(&mut rela, 8, (1 << 32) | object::elf::R_X86_64_GLOB_DAT.0 as u64);
+        w64(&mut rela, 8, (1 << 32) | glob_dat.0 as u64);
         let shstrtab = b"\0.dynsym\0.dynstr\0.rela.dyn\0.shstrtab\0";
 
         let (off_dynsym, off_dynstr) = (d.len(), d.len() + dynsym.len());
@@ -3930,6 +4010,107 @@ mod tests {
                 assert_eq!(slot, TARGET_GOT_SLOT, "{tag}: load does not use the target's slot");
             }
         }
+    }
+
+    /// A function the target imports without a PLT stub -- every import of
+    /// one built with `-fno-plt`, which calls through the GOT itself -- has no
+    /// address in the target, only the GOT slot the loader fills in. A call
+    /// to one was refused as a symbol the target "neither defines nor
+    /// imports", though `nm -D` lists it. It has to go through a stub in the
+    /// injected segment that jumps to whatever that slot holds, addressed
+    /// PC-relatively so a position-independent target needs nothing more.
+    #[test]
+    fn test_link_rlib_calls_a_got_only_import_through_a_stub() {
+        let pie = |mut d: Vec<u8>| {
+            d[0x10..0x12].copy_from_slice(&goblin::elf::header::ET_DYN.to_le_bytes());
+            d
+        };
+        let word = |d: &[u8], at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+
+        for target in [crafted_target_aarch64(), pie(crafted_target_aarch64())] {
+            let target = with_got_slot(target, "puts", None);
+            let rlib = build_rlib_call(true, "puts", object::elf::R_AARCH64_CALL26);
+            let (bin, applied) = run_link_on(&target, "rlib_stub_a64", &rlib);
+            assert_eq!(applied.len(), 1);
+            let d = bin.data();
+
+            let bl = word(d, 0x1000);
+            assert_eq!(bl & 0xfc00_0000, 0x9400_0000, "BL opcode");
+            let imm26 = (((bl & 0x03ff_ffff) as i32) << 6) >> 6;
+            let stub_va = (SPLICE_VA as i64 + imm26 as i64 * 4) as u64;
+            assert!(stub_va >= INJECT_BASE, "the call does not go to the injected segment");
+            let stub = bin.va_to_offset(stub_va).unwrap();
+
+            // adrp x16, slot; ldr x16, [x16, :lo12:slot]; br x16
+            let adrp = word(d, stub);
+            assert_eq!(adrp & 0x9f00_001f, 0x9000_0010, "adrp x16");
+            let imm21 = (((adrp >> 5) & 0x7ffff) << 2 | (adrp >> 29) & 3) as i64;
+            let page = (stub_va & !0xfff) as i64 + ((imm21 << 43) >> 43) * 0x1000;
+            let ldr = word(d, stub + 4);
+            assert_eq!(ldr & 0xffc0_03ff, 0xf940_0210, "ldr x16, [x16, #imm]");
+            let lo12 = ((ldr >> 10) & 0xfff) as i64 * 8;
+            assert_eq!((page + lo12) as u64, TARGET_GOT_SLOT, "stub loads another slot");
+            assert_eq!(word(d, stub + 8), 0xd61f_0200, "br x16");
+        }
+
+        for target in [crafted_target(), crafted_pie_target()] {
+            let target = with_got_slot(target, "puts", None);
+            let rlib = build_rlib_call(false, "puts", object::elf::R_X86_64_PLT32);
+            let (bin, applied) = run_link_on(&target, "rlib_stub_x64", &rlib);
+            assert_eq!(applied.len(), 1);
+            let d = bin.data();
+
+            assert_eq!(d[0x1000], 0xe8, "call opcode");
+            let stub_va = (SPLICE_VA as i64 + 5 + word(d, 0x1001) as i32 as i64) as u64;
+            assert!(stub_va >= INJECT_BASE, "the call does not go to the injected segment");
+            let stub = bin.va_to_offset(stub_va).unwrap();
+
+            // jmp [rip + slot]
+            assert_eq!(&d[stub..stub + 2], &[0xff, 0x25], "jmp [rip + disp32]");
+            let slot = (stub_va as i64 + 6 + word(d, stub + 2) as i32 as i64) as u64;
+            assert_eq!(slot, TARGET_GOT_SLOT, "stub jumps through another slot");
+        }
+    }
+
+    /// The stub is only for a name with nowhere else to call. A function the
+    /// target defines and also has a GOT slot for, as a shared library does
+    /// for each function it exports, is still called where it is defined.
+    #[test]
+    fn test_link_rlib_calls_a_definition_rather_than_its_got_slot() {
+        let helper = TARGET_BASE + 0x1900;
+        let target = with_got_slot(crafted_target(), "helper", Some(helper));
+        let rlib = build_rlib_call(false, "helper", object::elf::R_X86_64_PLT32);
+        let (bin, _) = run_link_on(&target, "rlib_stub_defined", &rlib);
+
+        let d = bin.data();
+        let disp = i32::from_le_bytes(d[0x1001..0x1005].try_into().unwrap());
+        assert_eq!((SPLICE_VA as i64 + 5 + disp as i64) as u64, helper);
+        let elf = goblin::elf::Elf::parse(d).unwrap();
+        assert!(
+            !elf.program_headers.iter().any(|ph| ph.p_vaddr == INJECT_BASE),
+            "nothing should have been injected"
+        );
+    }
+
+    /// A stub is somewhere to branch to and nothing else, so only a call or a
+    /// jump gets one. Any other reference to a GOT-only import has no address
+    /// to resolve to, and the refusal has to say the target does import the
+    /// name, not that it "neither defines nor imports" it.
+    #[test]
+    fn test_link_rlib_refuses_a_non_call_reference_to_a_got_only_import() {
+        let rlib_path = temp_path("rlib_stub_not_a_call");
+        let rlib = build_rlib_call(false, "puts", object::elf::R_X86_64_PC32);
+        fs::write(&rlib_path, rlib).unwrap();
+        let mut bin = load(&with_got_slot(crafted_target(), "puts", None));
+        let err = format!("{:#}", link_rlib(&mut bin, &rlib_path).unwrap_err());
+        fs::remove_file(&rlib_path).ok();
+
+        assert!(err.contains("\"puts\""), "{err}");
+        assert!(
+            err.contains(&format!("only through the GOT slot at {TARGET_GOT_SLOT:#x}")),
+            "{err}"
+        );
+        assert!(!err.contains("neither defines nor imports"), "{err}");
     }
 
     /// Link `rlib` into the crafted target and return the error it must produce.
