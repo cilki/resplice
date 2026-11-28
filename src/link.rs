@@ -2181,7 +2181,16 @@ fn link_objects<'d>(
             }
 
             let s = resolve(r.sym).with_context(context)?;
-            let mut got_va = got.get(r.sym).map(|&(gva, _)| gva);
+            // The slot synthesized for this symbol, when this reference is one
+            // of those that go through it. A symbol can be reached through the
+            // GOT in one place and directly in another (a function whose
+            // address is taken and which is also called), and the slot is none
+            // of the direct reference's business: going by the symbol alone
+            // had a position-independent target refuse that call as a GOT
+            // reference it could not relax.
+            let mut got_va = arch::needs_got(arch, r_type)
+                .then(|| got.get(r.sym).map(|&(gva, _)| gva))
+                .flatten();
 
             // An absolute address baked into a position-independent target is
             // wrong by its load base, and there is nothing left to correct it:
@@ -3568,6 +3577,13 @@ mod tests {
 
     /// [`build_rlib_got`] with the GOT-style relocation of type `r_type`.
     fn build_rlib_got_typed(r_type: object::elf::RelocationType) -> Vec<u8> {
+        build_rlib_table_refs(&GOT_SPLICE_CODE, &[(3, r_type)])
+    }
+
+    /// An rlib whose splice is `code`, with a relocation against its `TABLE`
+    /// for each `(offset, type)` of `relocs`, every one a 32-bit field at the
+    /// end of its instruction.
+    fn build_rlib_table_refs(code: &[u8], relocs: &[(u64, RelocationType)]) -> Vec<u8> {
         use object::write::{Object, Relocation, Symbol, SymbolSection as WSection};
         use object::{
             Architecture, BinaryFormat, Endianness, RelocationFlags, SectionKind, SymbolFlags,
@@ -3592,17 +3608,19 @@ mod tests {
 
         let name = format!(".rspl.{SPLICE_VA:x}.{:x}", SPLICE_VA + 0x20).into_bytes();
         let rspl = obj.add_section(vec![], name, SectionKind::Text);
-        obj.append_section_data(rspl, &GOT_SPLICE_CODE, 16);
-        obj.add_relocation(
-            rspl,
-            Relocation {
-                offset: 3,
-                symbol: table_sym,
-                addend: -4,
-                flags: RelocationFlags::Elf { r_type },
-            },
-        )
-        .unwrap();
+        obj.append_section_data(rspl, code, 16);
+        for &(offset, r_type) in relocs {
+            obj.add_relocation(
+                rspl,
+                Relocation {
+                    offset,
+                    symbol: table_sym,
+                    addend: -4,
+                    flags: RelocationFlags::Elf { r_type },
+                },
+            )
+            .unwrap();
+        }
 
         ar_wrap("splice.o", &obj.write().unwrap())
     }
@@ -3794,6 +3812,43 @@ mod tests {
         );
         let toff = bin.va_to_offset(table_va).unwrap();
         assert_eq!(&d[toff..toff + table_data().len()], &table_data());
+    }
+
+    /// Relaxing is per reference, and so is needing to be. A symbol reached
+    /// through the GOT in one place and directly in another -- a function
+    /// whose address is taken and which is also called, say -- gets a
+    /// synthesized slot for the first reference, and the second has nothing
+    /// to do with it. The slot used to be looked up by symbol alone, so in a
+    /// position-independent target the direct reference was taken for one
+    /// through the slot, found to be on no instruction that can be relaxed,
+    /// and refused as writing an absolute address it never wrote.
+    ///
+    /// `mov rax, [rip + TABLE@GOTPCREL]; lea rcx, [rip + TABLE]; ret`.
+    #[test]
+    fn test_link_rlib_keeps_a_direct_reference_beside_a_got_one_in_a_pie_target() {
+        const CODE: [u8; 15] = [
+            0x48, 0x8b, 0x05, 0, 0, 0, 0, // mov rax, [rip + TABLE@GOTPCREL]
+            0x48, 0x8d, 0x0d, 0, 0, 0, 0, // lea rcx, [rip + TABLE]
+            0xc3, // ret
+        ];
+        let rlib = build_rlib_table_refs(
+            &CODE,
+            &[(3, object::elf::R_X86_64_REX_GOTPCRELX), (10, object::elf::R_X86_64_PC32)],
+        );
+        let (bin, applied) = run_link_on(&crafted_pie_target(), "rlib_pie_got_and_direct", &rlib);
+        assert_eq!(applied.len(), 1);
+
+        let d = bin.data();
+        assert_eq!(&d[0x1000..0x1003], &[0x48, 0x8d, 0x05], "mov was not relaxed to lea");
+        assert_eq!(&d[0x1007..0x100a], &[0x48, 0x8d, 0x0d], "the direct lea was rewritten");
+        // Both end up addressing the injected table itself.
+        for field in [0x1003, 0x100a] {
+            let disp = i32::from_le_bytes(d[field..field + 4].try_into().unwrap());
+            let table_va = (TARGET_BASE as i64 + field as i64 + 4 + disp as i64) as u64;
+            assert!(table_va >= INJECT_BASE, "{table_va:#x} is not injected data");
+            let toff = bin.va_to_offset(table_va).unwrap();
+            assert_eq!(&d[toff..toff + table_data().len()], &table_data());
+        }
     }
 
     /// Address of the GOT slot [`with_got_slot`] gives the crafted target.
