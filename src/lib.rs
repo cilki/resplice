@@ -1554,8 +1554,9 @@ impl Binary {
             }
         }
 
-        // 3: functions the target imports through the PLT. The i-th
-        // `.rela.plt` entry maps to the `.plt` stub at
+        // 3: functions the target imports through the PLT. Each `.rela.plt`
+        // entry binds to the stub that jumps through its slot when the stubs
+        // can be read; otherwise the i-th entry maps to the `.plt` stub at
         // `plt_base + header + i * entry`, whose sizes are
         // architecture-specific. (MIPS classically uses `.MIPS.stubs` rather
         // than a `.plt` of this shape; its import binding is best-effort and
@@ -1591,6 +1592,19 @@ impl Binary {
                 let stride = (jmprel.sh_entsize as usize).max(rel_size);
                 let sym_stride =
                     dynsym.map_or(sym_size, |sh| (sh.sh_entsize as usize).max(sym_size));
+                // The stub that jumps through each `JUMP_SLOT`'s slot, read
+                // from the stubs themselves, since their size and section vary
+                // (see [`arch::plt_stub_slots`]). An IBT `.plt.sec` stub is
+                // the one code calls, so it wins over the lazy `.plt` entry.
+                let mut stub_for_slot: HashMap<u64, u64> = HashMap::new();
+                for sh in [Some(plt), self.section_by_name(&shdrs, ".plt.sec")]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(code) = self.section_bytes(&sh) {
+                        stub_for_slot.extend(arch::plt_stub_slots(self.arch, sh.sh_addr, code));
+                    }
+                }
                 for (i, rel) in (0..)
                     .map_while(|i| {
                         let at = i * stride;
@@ -1609,10 +1623,12 @@ impl Binary {
                     };
                     let name_off = endian.read_uint(entry, 0, 4) as usize;
                     if let Some(slot) = slot_for(&mut bound, &first_bytes, names, name_off) {
-                        let stub = plt
-                            .sh_addr
-                            .saturating_add(plt_header)
-                            .saturating_add(i as u64 * plt_entry);
+                        let r_offset = endian.read_uint(rel, 0, word);
+                        let stub = stub_for_slot.get(&r_offset).copied().unwrap_or_else(|| {
+                            plt.sh_addr
+                                .saturating_add(plt_header)
+                                .saturating_add(i as u64 * plt_entry)
+                        });
                         bind(&mut slot.global, Binding::Addr(stub));
                     }
                 }
@@ -3940,6 +3956,78 @@ mod tests {
                     "{arch:?} import {name}"
                 );
             }
+        }
+    }
+
+    /// An AArch64 linker gives every PLT stub a `bti c` landing pad when all
+    /// its inputs are BTI-marked (or under `-z force-bti`), which makes each
+    /// stub 24 bytes rather than 16. The i-th stub used to be looked for at
+    /// `plt + 32 + i * 16`, which for every import but the first is the middle
+    /// of another stub: the patched binary jumped through an unset `x17` and
+    /// crashed. The stub is the one that loads the import's `JUMP_SLOT`.
+    #[test]
+    fn target_symbols_bind_an_import_to_its_bti_plt_stub() {
+        use goblin::elf::sym::STT_FUNC;
+        let imports = ["__libc_start_main", "getpid", "abort", "printf"];
+        let mut bin = craft_elf(
+            Architecture::Arm64,
+            Endian::Little,
+            &[("f", STT_FUNC, 0x40_1100)],
+            &imports,
+        );
+        let got = PLT_ADDR + 0x1_0000;
+        let slot = |i: usize| got + 0x18 + 8 * i as u64;
+
+        // adrp x16, <page of va>; ldr x17, [x16, #:lo12:va]
+        let load = |pc: u64, va: u64| {
+            let imm = ((va & !0xfff) as i64 - (pc & !0xfff) as i64) >> 12;
+            let adrp = 0x9000_0010 | ((imm as u32 & 3) << 29) | (((imm >> 2) as u32 & 0x7_ffff) << 5);
+            [adrp, 0xf940_0211 | (((va & 0xfff) / 8) as u32) << 10]
+        };
+        let (bti, br, nop) = (0xd503_245f_u32, 0xd61f_0220_u32, 0xd503_201f_u32);
+        let mut insns = vec![bti, 0xa9bf_7bf0];
+        insns.extend(load(PLT_ADDR + 8, got + 16));
+        insns.extend([0x9100_0210, br, nop, nop]);
+        for i in 0..imports.len() {
+            let pc = PLT_ADDR + insns.len() as u64 * 4;
+            insns.push(bti);
+            insns.extend(load(pc + 4, slot(i)));
+            insns.extend([0x9100_0210, br, nop]);
+        }
+        let code: Vec<u8> = insns.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+        // Put the stubs behind `.plt`, and point each `JUMP_SLOT` at its slot.
+        let elf = goblin::elf::Elf::parse(bin.data()).unwrap();
+        let l = Class::of(true);
+        let plt = elf
+            .section_headers
+            .iter()
+            .position(|sh| elf.shdr_strtab.get_at(sh.sh_name) == Some(".plt"))
+            .unwrap();
+        let plt = elf.header.e_shoff as usize + plt * l.shentsize;
+        let rela_off = elf
+            .section_headers
+            .iter()
+            .find(|sh| sh.sh_type == goblin::elf::section_header::SHT_RELA)
+            .unwrap()
+            .sh_offset;
+        drop(elf);
+        let code_off = bin.data.len() as u64;
+        bin.data.extend_from_slice(&code);
+        Endian::Little.write_uint(&mut bin.data, plt + l.sh_offset, 8, code_off);
+        Endian::Little.write_uint(&mut bin.data, plt + l.sh_size, 8, code.len() as u64);
+        for i in 0..imports.len() {
+            let at = rela_off as usize + i * l.relasize;
+            Endian::Little.write_uint(&mut bin.data, at, 8, slot(i));
+        }
+
+        let found = bin.target_symbols(imports).unwrap();
+        for (i, name) in imports.iter().enumerate() {
+            assert_eq!(
+                found.resolve(name).unwrap(),
+                Some(PLT_ADDR + 32 + i as u64 * 24),
+                "import {name}"
+            );
         }
     }
 
