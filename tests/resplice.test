@@ -48,7 +48,7 @@ newFixture() {
 	rlib=target/release/lib$crate.rlib
 	mkdir -p "$fixture/src"
 	rm -f "$fixture/prog" "$fixture/prog.patched" "$fixture/prog.short" \
-		"$fixture/prog.bss" "$fixture/prog.lto" "$fixture/err"
+		"$fixture/prog.bss" "$fixture/prog.lto" "$fixture/prog.ints" "$fixture/err"
 	printf '%s\n' '[workspace]' '' '[package]' "name = \"$crate\"" \
 		'version = "0.0.0"' 'edition = "2024"' 'publish = false' '' \
 		'[lib]' 'crate-type = ["rlib"]' '' '[dependencies]' \
@@ -486,6 +486,72 @@ testDataSpliceReplacesTableAndRefusesAMissizedOne() {
 	! target/release/resplice "$fixture/prog" "$rlib" \
 		"$fixture/prog.short"
 	[ ! -e "$fixture/prog.short" ]
+}
+
+## A data splice over a table of pointers in a position-independent target.
+##
+## A PIE stores a pointer as a word plus an `R_*_RELATIVE` dynamic relocation,
+## and the loader computes the word from the relocation on the way into `main`.
+## So what a `static` splice writes over such a word does not survive the
+## loader, and the patch has to work through the relocation or not at all:
+##
+## - Pointers of the splice's own go in by aiming the target's relocations at
+##   them. They used to be refused as absolute addresses nothing relocates.
+## - Anything else is refused. Integers there used to be patched in, reported
+##   as applied, and overwritten at startup: the program printed the `name` it
+##   always had beside the spliced `price`.
+testDataSpliceOverPointersThePieTargetRelocates() {
+	newFixture
+	# `argc` picks the entry so the read survives constant folding.
+	printf '%s\n' '#include <stdio.h>' \
+		'struct item { const char *name; int price; int pad; };' \
+		'struct item items[2] = { { "apple", 5, 0 }, { "pear", 7, 0 } };' \
+		'int main(int argc, char **argv){ (void)argv; struct item *i = &items[argc & 1]; printf("%s %d\n", i->name, i->price); return 0; }' > "$fixture/prog.c"
+	buildPieTarget
+	readelf -hW "$fixture/prog" | grep -q 'Type:.*DYN'
+
+	[ "$("$fixture/prog")" = "pear 7" ]
+
+	symRange items
+	[ "$size" = "32" ]
+
+	# The same shape, with names of its own: both pointers are retargeted.
+	{
+		printf 'use resplice_macros::Splice;\n'
+		printf '#[repr(C)]\n'
+		printf 'struct Item { name: *const u8, price: i32, pad: i32 }\n'
+		printf 'unsafe impl Sync for Item {}\n'
+		printf '#[Splice(begin = %d, end = %d)]\n' "$va" "$end"
+		printf 'static ITEMS: [Item; 2] = [\n'
+		printf '    Item { name: b"kiwi\\0".as_ptr(), price: 50, pad: 0 },\n'
+		printf '    Item { name: b"plum\\0".as_ptr(), price: 70, pad: 0 },\n'
+		printf '];\n'
+	} > "$fixture/src/lib.rs"
+	buildFixture
+	applySplices
+	[ "$("$fixture/prog.patched")" = "plum 70" ]
+
+	# Integers over the pointers: must be refused, and must leave no output.
+	{
+		printf 'use resplice_macros::Splice;\n'
+		printf '#[Splice(begin = %d, end = %d)]\n' "$va" "$end"
+		printf 'static ITEMS: [u64; 4] = [0, 50, 0, 70];\n'
+	} > "$fixture/src/lib.rs"
+	buildFixture
+	! target/release/resplice "$fixture/prog" "$rlib" \
+		"$fixture/prog.ints" 2> "$fixture/err"
+	grep -q 'dynamic loader overwrites' "$fixture/err"
+	[ ! -e "$fixture/prog.ints" ]
+
+	# One field between the pointers is a splice of its own.
+	{
+		printf 'use resplice_macros::Splice;\n'
+		printf '#[Splice(begin = %d, end = %d)]\n' "$((va + 24))" "$((va + 28))"
+		printf 'static PRICE: i32 = 700;\n'
+	} > "$fixture/src/lib.rs"
+	buildFixture
+	applySplices
+	[ "$("$fixture/prog.patched")" = "pear 700" ]
 }
 
 ## A data splice over a *zero-initialized* table has to be refused as the `.bss`

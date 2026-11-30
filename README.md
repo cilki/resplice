@@ -523,6 +523,41 @@ So either keep those out of the data a splice can reach (index a byte array
 rather than a slice of references), or splice a target linked at fixed
 addresses (`cc -no-pie`).
 
+The one place a splice *can* store an address is where the target already
+stores one. A position-independent target keeps a pointer as a word plus a
+dynamic relocation (an `R_*_RELATIVE` in `readelf -r`, or an entry of the
+packed `DT_RELR` table), and the loader computes the word from that relocation
+before the program runs. A `static` splice that stores a pointer of its own in
+such a word has the target's relocation aimed at the new address, so a table of
+strings or handlers can be replaced by one of the same shape (on x86-64 and
+aarch64):
+
+```rust
+// The target's `op_t ops[2] = { inc, dbl };`: two relocated pointers.
+unsafe extern "C" { fn dbl(x: i32) -> i32; } // the target's own
+extern "C" fn triple(x: i32) -> i32 { x.wrapping_mul(3) }
+
+#[Splice(begin = 0x20038, end = 0x20048)]
+static OPS: [unsafe extern "C" fn(i32) -> i32; 2] = [triple, dbl];
+```
+
+Nothing *else* can go in such a word. Whatever the file holds there, the loader
+overwrites it on the way into `main`, so plain bytes over a relocated pointer
+are refused rather than reported as applied:
+
+```
+error: data splice 0x20048..0x20068 covers 0x20048..0x20050, which the dynamic
+loader overwrites at startup: the target has an `R_*_RELATIVE` relocation,
+which stores the load base plus its own addend there and ignores what the file
+holds. [...]
+```
+
+To change only the fields between the pointers of a table of structs, give
+each field a splice of its own; a range can be as narrow as one `i32`. A word
+the loader binds to a *symbol* cannot be replaced either way: a pointer to
+something the target imports, or, in a shared library, to a function it
+exports.
+
 LLVM can build such a table without being asked. A `match` whose arms only
 pick a value, or a loop over a constant table that it can see all of, may
 compile into a lookup table of addresses. That table is in a section named

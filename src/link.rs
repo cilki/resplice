@@ -39,7 +39,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::arch::{self, Endian};
-use crate::{Architecture, Binary};
+use crate::{Architecture, Binary, LoaderFill, LoaderSlot};
 
 /// The rlib's bytes, however we got hold of them.
 ///
@@ -182,6 +182,14 @@ struct Patch {
     trampoline: bool,
 }
 
+/// One `R_*_RELATIVE` dynamic relocation of the target to point somewhere
+/// else: `addend`, written over the `r_addend` at file offset `addend_off`.
+/// See [`loader_overwrites`].
+struct Retarget {
+    addend_off: usize,
+    addend: u64,
+}
+
 /// Read `rlib_path`, resolve every splice's relocations against `binary` (and
 /// the sections the splices reference), inject the referenced code/data as a new
 /// segment, and patch each splice into place.
@@ -235,7 +243,8 @@ pub fn link_rlib(binary: &mut Binary, rlib_path: &Path) -> Result<Vec<Applied>> 
 
     let mut blob: Vec<u8> = Vec::new();
     let mut patches: Vec<Patch> = Vec::new();
-    let has_code = link_objects(&objs, binary, base, &mut blob, &mut patches)?;
+    let mut retargets: Vec<Retarget> = Vec::new();
+    let has_code = link_objects(&objs, binary, base, &mut blob, &mut patches, &mut retargets)?;
 
     // An rlib with nothing to splice used to go through: a warning on stderr,
     // `applied 0 splice(s)` on stdout, an unchanged copy of the target at the
@@ -300,6 +309,14 @@ pub fn link_rlib(binary: &mut Binary, rlib_path: &Path) -> Result<Vec<Applied>> 
             code_len: patch.code.len(),
             trampoline: patch.trampoline,
         });
+    }
+    // The relocation tables are the target's own bytes, like the regions
+    // above, so their file offsets are just as stable across the injection.
+    let (endian, word) = (binary.endian(), if binary.is_64() { 8 } else { 4 });
+    for Retarget { addend_off, addend } in retargets {
+        let mut field = [0u8; 8];
+        endian.write_uint(&mut field, 0, word, addend);
+        binary.patch_bytes(addend_off, word, &field[..word])?;
     }
     Ok(applied)
 }
@@ -1020,6 +1037,82 @@ fn absolute_in_pie(what: &str, remedy: &str) -> anyhow::Error {
     )
 }
 
+/// Refusal for a splice over a word the dynamic loader writes at startup (see
+/// [`Binary::loader_slots`]), which would undo that part of the patch before
+/// the program runs.
+///
+/// The one thing a splice can usefully put in such a word is what the loader
+/// was going to compute for it anyway. A relative relocation makes the word
+/// the load base plus a link-time address, which is how a position-independent
+/// target stores a pointer -- so a `static` splice that stores a pointer there
+/// (an [`arch::pointer_reloc`] of its own, at exactly that word) keeps the
+/// target's relocation and has it produce the new address instead: the word is
+/// given the link-time address, and so is the relocation's addend when it
+/// carries one ([`Retarget`]). That is what lets a table of strings or handlers
+/// in a PIE be replaced by one of the same shape, and it needs no dynamic
+/// relocation the target did not already have.
+///
+/// Everything else is refused: plain bytes over a relocated word, a word bound
+/// to a symbol at load time, and any relocated word under a code splice.
+fn loader_overwrites(
+    (begin, end): (u64, u64),
+    code: bool,
+    slot: &LoaderSlot,
+    word: u64,
+    retargetable: bool,
+) -> anyhow::Error {
+    let (at, slot_end) = (slot.addr, slot.addr.saturating_add(word));
+    let kind = if code { "code" } else { "data" };
+    let (does, relative) = match slot.fill {
+        LoaderFill::BasePlusAddend { .. } => (
+            "an `R_*_RELATIVE` relocation, which stores the load base plus its own \
+             addend there and ignores what the file holds",
+            true,
+        ),
+        LoaderFill::BasePlusContents => (
+            "a relative relocation, which adds the load base to whatever is there",
+            true,
+        ),
+        LoaderFill::Other => (
+            "a relocation resolved when the program is loaded, typically to the \
+             address of a symbol",
+            false,
+        ),
+    };
+    // A word at either edge of the range leaves only one way round it.
+    let narrow = format!(
+        "leave the word to the target by {} (a range may be as narrow as one field)",
+        match (at > begin, slot_end < end) {
+            (true, true) => format!(
+                "ending the splice at {at:#x}, or beginning one at {slot_end:#x}"
+            ),
+            (true, false) => format!("ending the splice at {at:#x}"),
+            (false, _) => format!("beginning the splice at {slot_end:#x}"),
+        }
+    );
+    let remedy = if code {
+        "Check that `begin`/`end` are the address of code: a target relocates its \
+         own instructions only when it was built without `-fPIC` (a text \
+         relocation), and such code cannot be replaced by a splice"
+            .to_string()
+    } else if relative && retargetable {
+        format!(
+            "The target keeps a pointer in that word. To change where it points, \
+             store a pointer there -- a reference, a function pointer, or the \
+             address of an `extern` item of the target -- and resplice points the \
+             target's relocation at it; otherwise {narrow}"
+        )
+    } else {
+        format!("Splice around it: {narrow}")
+    };
+    anyhow!(
+        "{kind} splice {begin:#x}..{end:#x} covers {at:#x}..{slot_end:#x}, which the \
+         dynamic loader overwrites at startup: the target has {does}. Whatever the \
+         splice writes there is gone before the program runs, so the patch would \
+         be reported as applied and not take effect. {remedy}"
+    )
+}
+
 /// Whether `section` is a lookup table LLVM built out of a `match`, rather than
 /// data the source wrote.
 ///
@@ -1547,6 +1640,7 @@ fn link_objects<'d>(
     base: u64,
     blob: &mut Vec<u8>,
     patches: &mut Vec<Patch>,
+    retargets: &mut Vec<Retarget>,
 ) -> Result<bool> {
     let arch = target.architecture();
     let endian = target.endian();
@@ -1647,6 +1741,18 @@ fn link_objects<'d>(
         let off = off.with_context(|| format!("splice {begin:#x}..{end:#x}"))?;
         splice_off.insert(si, off)?;
     }
+
+    // The words of those regions the dynamic loader writes at startup, over
+    // whatever is patched into them. Each splice is held to them once its
+    // relocations are applied below; see [`loader_overwrites`].
+    let loader_slots = target.loader_slots(
+        &splice_idxs
+            .iter()
+            .map(|&si| secs[si].splice.unwrap())
+            .collect::<Vec<_>>(),
+    )?;
+    let word: usize = if is_64 { 8 } else { 4 };
+    let pointer = arch::pointer_reloc(arch);
 
     // Index of what the rlib's members define, for references that are
     // undefined in the member carrying them. See [`exports_for`].
@@ -2187,6 +2293,21 @@ fn link_objects<'d>(
         let mut out = if is_fit_splice { sec.bytes.to_vec() } else { Vec::new() };
         let relocs = &rels[sec.relocs.clone()];
 
+        // The loader's own writes into this splice's region, and which of them
+        // a pointer stored by the splice has taken over. Empty for nearly
+        // every section: code has no dynamic relocations, and neither does the
+        // data of a target linked at fixed addresses.
+        let slots: &[LoaderSlot] = match sec.splice {
+            Some((begin, end)) if !loader_slots.is_empty() => {
+                let lo = loader_slots
+                    .partition_point(|s| s.addr.saturating_add(word as u64) <= begin);
+                let hi = loader_slots.partition_point(|s| s.addr < end);
+                &loader_slots[lo..hi]
+            }
+            _ => &[],
+        };
+        let mut taken = vec![false; slots.len()];
+
         for r in relocs {
             // Both the resolution and the encoding below can fail, and neither
             // message is actionable without knowing which splice (or which of
@@ -2247,6 +2368,22 @@ fn link_objects<'d>(
             let s = resolve(r.sym).with_context(context)?;
             let mut got_va = got.get(r.sym).map(|&(gva, _)| gva);
 
+            // A pointer a `static` splice stores in a word the target already
+            // relocates. When that relocation is relative to the load base, it
+            // is kept and made to produce this address instead; see
+            // [`loader_overwrites`]. An `SHN_ABS` symbol is a constant, not an
+            // address, and must not have a load base added to it.
+            let on_slot = (!slots.is_empty()
+                && is_fit_splice
+                && !sec.code
+                && Some(r.r_type) == pointer)
+            .then(|| slots.iter().position(|slot| slot.addr == p))
+            .flatten();
+            let retarget = on_slot.filter(|&i| {
+                let sym = &syms[r.sym];
+                slots[i].fill != LoaderFill::Other && (sym.section.is_some() || sym.undefined)
+            });
+
             // An absolute address baked into a position-independent target is
             // wrong by its load base, and there is nothing left to correct it:
             // the dynamic relocations that would have done so were emitted when
@@ -2267,7 +2404,10 @@ fn link_objects<'d>(
                 let sym = &syms[r.sym];
                 sym.section.is_some() || sym.undefined
             } {
-                if arch::writes_absolute_address(arch, r.r_type) {
+                // Not a pointer stored in a word the loader fills in: that
+                // one either has the target's relocation to correct it, or is
+                // refused below for what the loader does there instead.
+                if arch::writes_absolute_address(arch, r.r_type) && on_slot.is_none() {
                     let name = sec_name(objs, si);
                     let location = panic_location(
                         name,
@@ -2384,9 +2524,28 @@ fn link_objects<'d>(
                 pair_lo,
             )
             .with_context(context)?;
+
+            if let Some(i) = retarget {
+                taken[i] = true;
+                if let LoaderFill::BasePlusAddend { addend_off } = slots[i].fill {
+                    retargets.push(Retarget {
+                        addend_off,
+                        addend: endian.read_uint(&out, r.offset as usize, word),
+                    });
+                }
+            }
         }
 
         if let Some((begin, end)) = sec.splice {
+            if let Some(i) = taken.iter().position(|&taken| !taken) {
+                return Err(loader_overwrites(
+                    (begin, end),
+                    sec.code,
+                    &slots[i],
+                    word as u64,
+                    pointer.is_some(),
+                ));
+            }
             if is_fit_splice {
                 patches.push(Patch {
                     begin,
@@ -3871,6 +4030,355 @@ mod tests {
         assert_eq!(&d[toff..toff + table_data().len()], &table_data());
     }
 
+    /// Where the tests below put a two-pointer table in the crafted target.
+    const TABLE_VA: u64 = TARGET_BASE + 0x1800;
+    /// File offsets [`with_dynamic`] puts its `DT_RELA` and `DT_RELR` tables at.
+    const RELA_OFF: usize = 0x300;
+
+    /// `target` with a `PT_DYNAMIC` naming the relocations the loader applies
+    /// at startup: `rela` as `(r_offset, r_type, r_addend)` entries of the
+    /// table `rela_tag` names (`DT_RELA`, or `DT_JMPREL` for the PLT's), and
+    /// `relr` as the words of a `DT_RELR` table. All of it sits in the first
+    /// page, which the one `PT_LOAD` maps.
+    fn with_dynamic(
+        mut d: Vec<u8>,
+        rela_tag: u64,
+        rela: &[(u64, u32, u64)],
+        relr: &[u64],
+    ) -> Vec<u8> {
+        use goblin::elf::dynamic::{DT_JMPREL, DT_PLTRELSZ, DT_RELA, DT_RELASZ};
+        const DYNAMIC_OFF: usize = 0x200;
+        const RELR_OFF: usize = 0x500;
+        let w64 = |d: &mut [u8], at: usize, v: u64| d[at..at + 8].copy_from_slice(&v.to_le_bytes());
+
+        for (i, &(r_offset, r_type, r_addend)) in rela.iter().enumerate() {
+            let at = RELA_OFF + i * 24;
+            w64(&mut d, at, r_offset);
+            w64(&mut d, at + 8, r_type as u64);
+            w64(&mut d, at + 16, r_addend);
+        }
+        for (i, &word) in relr.iter().enumerate() {
+            w64(&mut d, RELR_OFF + i * 8, word);
+        }
+        let size_tag = match rela_tag {
+            DT_RELA => DT_RELASZ,
+            DT_JMPREL => DT_PLTRELSZ,
+            other => panic!("no size tag for dynamic tag {other}"),
+        };
+        let tags = [
+            (rela_tag, TARGET_BASE + RELA_OFF as u64),
+            (size_tag, rela.len() as u64 * 24),
+            (36, TARGET_BASE + RELR_OFF as u64), // DT_RELR
+            (35, relr.len() as u64 * 8),         // DT_RELRSZ
+            (0, 0),                              // DT_NULL
+        ];
+        for (i, (tag, value)) in tags.into_iter().enumerate() {
+            w64(&mut d, DYNAMIC_OFF + i * 16, tag);
+            w64(&mut d, DYNAMIC_OFF + i * 16 + 8, value);
+        }
+
+        // A third program header, after the PT_LOAD and the PT_NOTE.
+        let ph = 64 + 2 * 56;
+        d[ph..ph + 4].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
+        d[ph + 4..ph + 8].copy_from_slice(&4u32.to_le_bytes()); // R
+        w64(&mut d, ph + 8, DYNAMIC_OFF as u64);
+        w64(&mut d, ph + 16, TARGET_BASE + DYNAMIC_OFF as u64);
+        w64(&mut d, ph + 24, TARGET_BASE + DYNAMIC_OFF as u64);
+        w64(&mut d, ph + 32, tags.len() as u64 * 16);
+        w64(&mut d, ph + 40, tags.len() as u64 * 16);
+        w64(&mut d, ph + 48, 8);
+        d[0x38..0x3a].copy_from_slice(&3u16.to_le_bytes()); // e_phnum
+        d
+    }
+
+    /// An rlib whose `static` splice replaces the two-word table at
+    /// [`TABLE_VA`]: a pointer to a function of its own, then either a pointer
+    /// two bytes into a string of its own or, with `second_pointer` unset, the
+    /// plain bytes [`PLAIN_WORD`]. `symbol` instead aims the first pointer at
+    /// an absolute symbol of that value -- a constant, not an address.
+    fn build_rlib_pointer_table(
+        aarch64: bool,
+        second_pointer: bool,
+        symbol: Option<u64>,
+    ) -> Vec<u8> {
+        use object::write::{Object, Relocation, Symbol, SymbolSection as WSection};
+        use object::{
+            Architecture, BinaryFormat, Endianness, RelocationFlags, SectionKind, SymbolFlags,
+            SymbolKind, SymbolScope,
+        };
+
+        let (arch, r_type, ret): (_, _, &[u8]) = if aarch64 {
+            (Architecture::Aarch64, object::elf::R_AARCH64_ABS64, &[0xc0, 0x03, 0x5f, 0xd6])
+        } else {
+            (Architecture::X86_64, object::elf::R_X86_64_64, &[0xc3])
+        };
+        let mut obj = Object::new(BinaryFormat::Elf, arch, Endianness::Little);
+
+        let text = obj.add_section(vec![], b".text.handler".to_vec(), SectionKind::Text);
+        obj.append_section_data(text, ret, 4);
+        let handler = match symbol {
+            None => obj.section_symbol(text),
+            Some(value) => obj.add_symbol(Symbol {
+                name: b"LIMIT".to_vec(),
+                value,
+                size: 0,
+                kind: SymbolKind::Data,
+                scope: SymbolScope::Compilation,
+                weak: false,
+                section: WSection::Absolute,
+                flags: SymbolFlags::None,
+            }),
+        };
+        let strs = obj.add_section(vec![], b".rodata.str1.1".to_vec(), SectionKind::ReadOnlyData);
+        obj.append_section_data(strs, &STR_DATA, 1);
+        let string = obj.section_symbol(strs);
+
+        let name = format!(".rspl.{TABLE_VA:x}.{:x}", TABLE_VA + 16).into_bytes();
+        let rspl = obj.add_section(vec![], name, SectionKind::ReadOnlyData);
+        let mut table = [0u8; 16];
+        if !second_pointer {
+            table[8..].copy_from_slice(&PLAIN_WORD.to_le_bytes());
+        }
+        obj.append_section_data(rspl, &table, 8);
+        for (offset, symbol, addend) in [(0, handler, 0), (8, string, 2)] {
+            if offset == 8 && !second_pointer {
+                continue;
+            }
+            obj.add_relocation(
+                rspl,
+                Relocation {
+                    offset,
+                    symbol,
+                    addend,
+                    flags: RelocationFlags::Elf { r_type },
+                },
+            )
+            .unwrap();
+        }
+        ar_wrap("splice.o", &obj.write().unwrap())
+    }
+
+    /// What [`build_rlib_pointer_table`] stores in a word that is not a pointer.
+    const PLAIN_WORD: u64 = 0x1122_3344_5566_7788;
+
+    /// `R_X86_64_RELATIVE`/`R_AARCH64_RELATIVE` and the `GLOB_DAT` of each, for
+    /// the crafted target of that architecture.
+    fn dyn_types(aarch64: bool) -> (u32, u32) {
+        if aarch64 {
+            (object::elf::R_AARCH64_RELATIVE.0, object::elf::R_AARCH64_GLOB_DAT.0)
+        } else {
+            (object::elf::R_X86_64_RELATIVE.0, object::elf::R_X86_64_GLOB_DAT.0)
+        }
+    }
+
+    /// [`crafted_target`] for either architecture, position-independent.
+    fn crafted_pie(aarch64: bool) -> Vec<u8> {
+        let mut d = if aarch64 { crafted_target_aarch64() } else { crafted_target() };
+        d[0x10..0x12].copy_from_slice(&goblin::elf::header::ET_DYN.to_le_bytes());
+        d
+    }
+
+    /// A position-independent target stores a pointer as a word plus an
+    /// `R_*_RELATIVE` dynamic relocation, and the loader computes the word from
+    /// the relocation's addend alone. A `static` splice that stores pointers of
+    /// its own in those words was refused outright, as an absolute address
+    /// nothing would relocate -- so a table of strings or handlers in a PIE
+    /// could not be replaced at all. The relocations are already there: aiming
+    /// their addends at the new addresses is all it takes.
+    #[test]
+    fn test_link_rlib_retargets_the_targets_relative_relocations() {
+        use goblin::elf::dynamic::DT_RELA;
+        let word = |d: &[u8], at: usize| u64::from_le_bytes(d[at..at + 8].try_into().unwrap());
+
+        for aarch64 in [false, true] {
+            let (relative, _) = dyn_types(aarch64);
+            let target = with_dynamic(
+                crafted_pie(aarch64),
+                DT_RELA,
+                &[
+                    (TABLE_VA, relative, 0x1111),
+                    (TABLE_VA + 8, relative, 0x2222),
+                    // The word after the table: not the splice's to touch.
+                    (TABLE_VA + 16, relative, 0x3333),
+                ],
+                &[],
+            );
+            let rlib = build_rlib_pointer_table(aarch64, true, None);
+            let (bin, applied) = run_link_on(&target, "rlib_retarget", &rlib);
+            assert_eq!(applied.len(), 1);
+
+            let d = bin.data();
+            let (handler, string) = (word(d, RELA_OFF + 16), word(d, RELA_OFF + 24 + 16));
+            assert!(handler >= INJECT_BASE, "addend {handler:#x} is not the injected fn");
+            let ret: &[u8] = if aarch64 { &[0xc0, 0x03, 0x5f, 0xd6] } else { &[0xc3] };
+            let off = bin.va_to_offset(handler).unwrap();
+            assert_eq!(&d[off..off + ret.len()], ret);
+            // `S + A`: two bytes into the injected string.
+            let off = bin.va_to_offset(string).unwrap();
+            assert_eq!(&d[off..off + 2], &STR_DATA[2..]);
+            // The words hold the same link-time addresses, as a linker leaves
+            // them, and the relocations are otherwise as they were.
+            assert_eq!([word(d, 0x1800), word(d, 0x1808)], [handler, string]);
+            for i in 0..3 {
+                assert_eq!(word(d, RELA_OFF + i * 24), TABLE_VA + i as u64 * 8);
+                assert_eq!(word(d, RELA_OFF + i * 24 + 8), relative as u64);
+            }
+            assert_eq!(word(d, RELA_OFF + 2 * 24 + 16), 0x3333, "neighbour retargeted");
+        }
+    }
+
+    /// `-z pack-relative-relocs` keeps no addend: a `DT_RELR` entry has the
+    /// loader add the load base to what the word already holds, so the
+    /// link-time address the splice writes there is the whole of the job.
+    #[test]
+    fn test_link_rlib_stores_pointers_in_relr_words() {
+        use goblin::elf::dynamic::DT_RELA;
+        let word = |d: &[u8], at: usize| u64::from_le_bytes(d[at..at + 8].try_into().unwrap());
+        // The word at `TABLE_VA`, then a bitmap naming the one after it.
+        let target = with_dynamic(crafted_pie_target(), DT_RELA, &[], &[TABLE_VA, 0b11]);
+
+        let rlib = build_rlib_pointer_table(false, true, None);
+        let (bin, applied) = run_link_on(&target, "rlib_relr", &rlib);
+        assert_eq!(applied.len(), 1);
+        let d = bin.data();
+        assert!(word(d, 0x1800) >= INJECT_BASE && word(d, 0x1808) >= INJECT_BASE);
+
+        // Plain bytes in the second word would have the load base added.
+        let plain = build_rlib_pointer_table(false, false, None);
+        let msg = link_err_on(&target, "rlib_relr_plain", &plain);
+        assert!(msg.contains("0x401808..0x401810"), "message was {msg:?}");
+        assert!(msg.contains("adds the load base"), "message was {msg:?}");
+    }
+
+    /// The other side of it. Whatever a splice writes over a word the loader
+    /// relocates is gone before `main`, so a `static` of integers spliced over
+    /// a PIE's table of pointers was reported as applied and changed nothing --
+    /// or changed only the fields in between, leaving a table half the
+    /// target's and half the splice's.
+    #[test]
+    fn test_link_rlib_refuses_bytes_the_loader_overwrites() {
+        use goblin::elf::dynamic::{DT_JMPREL, DT_RELA};
+
+        for aarch64 in [false, true] {
+            let (relative, glob_dat) = dyn_types(aarch64);
+            let both = [(TABLE_VA, relative, 0x1111), (TABLE_VA + 8, relative, 0x2222)];
+            let pie = || crafted_pie(aarch64);
+
+            // Plain bytes over a relative relocation.
+            let target = with_dynamic(pie(), DT_RELA, &both, &[]);
+            let plain = build_rlib_pointer_table(aarch64, false, None);
+            let msg = link_err_on(&target, "rlib_loader_plain", &plain);
+            assert!(msg.contains("data splice 0x401800..0x401810"), "message was {msg:?}");
+            assert!(msg.contains("0x401808..0x401810"), "message was {msg:?}");
+            assert!(msg.contains("dynamic loader overwrites"), "message was {msg:?}");
+            assert!(msg.contains("store a pointer there"), "message was {msg:?}");
+            assert!(msg.contains("ending the splice at 0x401808"), "message was {msg:?}");
+
+            // An absolute symbol is a constant: adding the load base to it
+            // would make it something else.
+            let constant = build_rlib_pointer_table(aarch64, true, Some(0x40));
+            let msg = link_err_on(&target, "rlib_loader_const", &constant);
+            assert!(msg.contains("0x401800..0x401808"), "message was {msg:?}");
+            assert!(msg.contains("beginning the splice at 0x401808"), "message was {msg:?}");
+
+            // A pointer over a word bound to a symbol at load time: there is
+            // no addend to aim, and the loader's lookup wins. Not blamed on
+            // the absence of a relocation, which is not what is wrong here.
+            let bound = [(TABLE_VA, relative, 0x1111), (TABLE_VA + 8, glob_dat, 0)];
+            let target = with_dynamic(pie(), DT_RELA, &bound, &[]);
+            let pointers = build_rlib_pointer_table(aarch64, true, None);
+            let msg = link_err_on(&target, "rlib_loader_symbol", &pointers);
+            assert!(msg.contains("0x401808..0x401810"), "message was {msg:?}");
+            assert!(msg.contains("address of a symbol"), "message was {msg:?}");
+            assert!(!msg.contains("store a pointer there"), "message was {msg:?}");
+            assert!(!msg.contains("adds no dynamic relocations"), "message was {msg:?}");
+
+            // A relocated word under a code splice (a text relocation).
+            let text = [(SPLICE_VA + 8, relative, 0x1111)];
+            let target = with_dynamic(pie(), DT_RELA, &text, &[]);
+            let code = if aarch64 {
+                build_rlib_aarch64(SPLICE_VA + 0x20)
+            } else {
+                build_rlib(SPLICE_VA + 0x20)
+            };
+            let msg = link_err_on(&target, "rlib_loader_code", &code);
+            assert!(msg.contains("code splice 0x401000..0x401020"), "message was {msg:?}");
+            assert!(msg.contains("0x401008..0x401010"), "message was {msg:?}");
+
+            // The PLT's relocations are bound lazily, and a splice over a slot
+            // of theirs is how an import is redirected: left alone. (Linked at
+            // fixed addresses, so the pointer in the first word is fine.)
+            let fixed = if aarch64 { crafted_target_aarch64() } else { crafted_target() };
+            let target = with_dynamic(fixed, DT_JMPREL, &both, &[]);
+            let (bin, applied) = run_link_on(&target, "rlib_loader_plt", &plain);
+            assert_eq!(applied.len(), 1);
+            assert_eq!(&bin.data()[0x1808..0x1810], &PLAIN_WORD.to_le_bytes());
+
+            // And a pointer where the target relocates nothing is still the
+            // absolute address it always was.
+            let target = with_dynamic(pie(), DT_RELA, &[(TABLE_VA, relative, 0x1111)], &[]);
+            let msg = link_err_on(&target, "rlib_loader_none", &pointers);
+            assert!(msg.contains("adds no dynamic relocations"), "message was {msg:?}");
+        }
+    }
+
+    /// `loader_slots` reads the three tables the loader applies and keeps the
+    /// words that touch a range, however they are encoded.
+    #[test]
+    fn loader_slots_are_read_from_every_table_and_filtered_by_range() {
+        use crate::{LoaderFill, LoaderSlot};
+        use goblin::elf::dynamic::DT_RELA;
+        let (relative, glob_dat) = dyn_types(false);
+        let target = with_dynamic(
+            crafted_pie_target(),
+            DT_RELA,
+            &[
+                (TABLE_VA + 0x40, glob_dat, 0),
+                (TABLE_VA, relative, 0x1111),
+                (0, 0, 0), // R_X86_64_NONE
+            ],
+            // `TABLE_VA + 0x100`, then the 1st, 3rd and 63rd words after it,
+            // then (second bitmap) the 64th.
+            &[TABLE_VA + 0x100, 1 << 1 | 1 << 3 | 1 << 63 | 1, 1 << 1 | 1],
+        );
+        let bin = load(&target);
+        let relr = |n: u64| LoaderSlot {
+            addr: TABLE_VA + 0x100 + n * 8,
+            fill: LoaderFill::BasePlusContents,
+        };
+
+        let all = bin.loader_slots(&[(TARGET_BASE, TARGET_BASE + FILE_LEN as u64)]).unwrap();
+        assert_eq!(
+            all,
+            [
+                LoaderSlot {
+                    addr: TABLE_VA,
+                    fill: LoaderFill::BasePlusAddend { addend_off: RELA_OFF + 24 + 16 },
+                },
+                LoaderSlot { addr: TABLE_VA + 0x40, fill: LoaderFill::Other },
+                relr(0),
+                relr(1),
+                relr(3),
+                relr(63),
+                relr(64),
+            ]
+        );
+
+        // A range that only clips a word still has it, one that ends where a
+        // word begins does not, and ranges are matched whatever their order.
+        let some = bin
+            .loader_slots(&[
+                (TABLE_VA + 0x100 + 8 * 8, TABLE_VA + 0x100 + 63 * 8 + 1),
+                (TABLE_VA + 7, TABLE_VA + 0x40),
+            ])
+            .unwrap();
+        assert_eq!(some, [all[0], relr(63)]);
+        assert!(bin.loader_slots(&[]).unwrap().is_empty());
+        // No `PT_DYNAMIC`, no loader relocations.
+        let bin = load(&crafted_pie_target());
+        assert!(bin.loader_slots(&[(TARGET_BASE, TARGET_BASE + 0x2000)]).unwrap().is_empty());
+    }
+
     /// Address of the GOT slot [`with_got_slot`] gives the crafted target.
     const TARGET_GOT_SLOT: u64 = TARGET_BASE + 0x1800;
 
@@ -4115,11 +4623,18 @@ mod tests {
 
     /// Link `rlib` into the crafted target and return the error it must produce.
     fn link_err(tag: &str, rlib: &[u8]) -> String {
+        link_err_on(&crafted_target(), tag, rlib)
+    }
+
+    /// [`link_err`] against a target of the caller's choosing, which the
+    /// refusal must also have left exactly as it was.
+    fn link_err_on(target: &[u8], tag: &str, rlib: &[u8]) -> String {
         let rlib_path = temp_path(tag);
         fs::write(&rlib_path, rlib).unwrap();
-        let mut bin = load(&crafted_target());
+        let mut bin = load(target);
         let result = link_rlib(&mut bin, &rlib_path);
         fs::remove_file(&rlib_path).ok();
+        assert_eq!(bin.data(), target, "a refused link modified the target");
         match result {
             Ok(applied) => panic!("expected an error, linked {} splice(s)", applied.len()),
             Err(e) => format!("{e:#}"),

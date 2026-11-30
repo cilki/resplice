@@ -212,6 +212,32 @@ impl TargetSymbols<'_> {
     }
 }
 
+/// A word of the target's image that the dynamic loader writes before the
+/// program runs: the place of one dynamic relocation the loader always
+/// applies. See [`Binary::loader_slots`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoaderSlot {
+    /// Virtual address of the word.
+    pub addr: u64,
+    /// What the loader puts there.
+    pub fill: LoaderFill,
+}
+
+/// What the dynamic loader stores in a [`LoaderSlot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoaderFill {
+    /// An `R_*_RELATIVE` relocation carrying its own addend (`DT_RELA`): the
+    /// load base plus the `r_addend` at this file offset. What the word holds
+    /// in the file is never read.
+    BasePlusAddend { addend_off: usize },
+    /// A relative relocation without one (`DT_RELR`, or `R_*_RELATIVE` in
+    /// `DT_REL`): the load base is added to whatever the word holds.
+    BasePlusContents,
+    /// Anything else: the address of a symbol looked up at load time, a TLS
+    /// offset, an ifunc's result. Nothing in the image says what it will be.
+    Other,
+}
+
 /// The NUL-terminated string at `off` in a string table, read straight out of
 /// its bytes.
 ///
@@ -794,7 +820,9 @@ impl Binary {
     ///
     /// [`link_rlib`] therefore refuses the absolute references rather than
     /// reporting a successful splice whose binary faults. See
-    /// `arch::writes_absolute_address`.
+    /// `arch::writes_absolute_address`. The exception is a pointer stored
+    /// where the target already has a relative relocation to correct it: see
+    /// [`loader_slots`](Self::loader_slots).
     pub fn is_position_independent(&self) -> bool {
         use goblin::elf::header::ET_DYN;
         // `e_type` is the first field after the 16-byte identifier in both ELF
@@ -1701,6 +1729,156 @@ impl Binary {
         }
 
         Ok(TargetSymbols { bound, got })
+    }
+
+    /// The words within `ranges` (each `[begin, end)`) that the dynamic loader
+    /// writes at startup, sorted by address.
+    ///
+    /// A patch is bytes in the file, and the file is not the last word on what
+    /// the program sees: the loader applies the target's dynamic relocations
+    /// to the mapped image before any of its code runs. A position-independent
+    /// target has one for every pointer it stores -- each entry of a table of
+    /// strings or handlers is an `R_*_RELATIVE` whose word becomes the load
+    /// base plus an addend kept in the relocation itself. So a `static` splice
+    /// over such a table was written, reported as applied, and overwritten
+    /// again on the way into `main`: the patched program ran with the table it
+    /// always had, or with the splice's integers and the original's pointers
+    /// interleaved.
+    ///
+    /// The tables are found the way the loader finds them, through
+    /// `PT_DYNAMIC`, so a target without section headers answers the same.
+    /// `DT_RELA`, `DT_REL` and `DT_RELR` are the ones applied unconditionally.
+    /// `DT_JMPREL` is left out on purpose: its slots are bound lazily unless
+    /// the target asks otherwise, and a splice over one is the long-standing
+    /// way to redirect an import.
+    ///
+    /// Only slots overlapping one of `ranges` are returned, since the table is
+    /// the target's and can run to hundreds of thousands of entries while a
+    /// run typically splices code, which has none. The ranges are taken to be
+    /// disjoint; overlapping ones are refused by [`link_rlib`] whatever this
+    /// finds.
+    pub fn loader_slots(&self, ranges: &[(u64, u64)]) -> Result<Vec<LoaderSlot>> {
+        use goblin::elf::dynamic::{DT_NULL, DT_REL, DT_RELA, DT_RELASZ, DT_RELSZ};
+        use goblin::elf::program_header::PT_DYNAMIC;
+        // `-z pack-relative-relocs`; newer than the `goblin` constants.
+        const DT_RELRSZ: u64 = 35;
+        const DT_RELR: u64 = 36;
+
+        let mut found = Vec::new();
+        let mut ranges = ranges.to_vec();
+        ranges.sort_unstable();
+        let (Some(&(lowest, _)), Some(highest)) =
+            (ranges.first(), ranges.iter().map(|r| r.1).max())
+        else {
+            return Ok(found);
+        };
+        let phdrs = self.program_headers()?;
+        let Some(dynamic) = phdrs.iter().find(|ph| ph.p_type == PT_DYNAMIC) else {
+            return Ok(found);
+        };
+
+        let c = self.class();
+        let (word, endian) = (c.word, self.endian);
+        // Every length below is read out of the target and unvetted, so a
+        // table the image does not hold is skipped rather than read out of
+        // bounds: the loader could not have applied it either.
+        let bytes = |off: usize, len: u64| -> Option<&[u8]> {
+            self.data.get(off..off.checked_add(usize::try_from(len).ok()?)?)
+        };
+        // (address, size in bytes) of each table, as `.dynamic` gives them.
+        let (mut rela, mut rel, mut relr) = ((None, 0), (None, 0), (None, 0));
+        let entries = bytes(dynamic.p_offset as usize, dynamic.p_filesz).unwrap_or(&[]);
+        for entry in entries.chunks_exact(2 * word) {
+            let value = endian.read_uint(entry, word, word);
+            match endian.read_uint(entry, 0, word) {
+                DT_NULL => break,
+                DT_RELA => rela.0 = Some(value),
+                DT_RELASZ => rela.1 = value,
+                DT_REL => rel.0 = Some(value),
+                DT_RELSZ => rel.1 = value,
+                DT_RELR => relr.0 = Some(value),
+                DT_RELRSZ => relr.1 = value,
+                _ => {}
+            }
+        }
+        // A table's bytes and the file offset they start at.
+        let table = |(addr, size): (Option<u64>, u64)| -> Option<(usize, &[u8])> {
+            let off = self.translate(&phdrs, addr?, size, false).ok()?;
+            Some((off, bytes(off, size)?))
+        };
+
+        let slot = word as u64;
+        // Whether the word at `addr` overlaps one of the ranges: only the one
+        // with the greatest `begin` below the word's end can.
+        let wanted = |addr: u64| {
+            let end = addr.saturating_add(slot);
+            if end <= lowest || addr >= highest {
+                return false;
+            }
+            let i = ranges.partition_point(|&(begin, _)| begin < end);
+            i > 0 && ranges[i - 1].1 > addr
+        };
+
+        let relative = match self.arch {
+            Architecture::X86 | Architecture::X86_64 => Some(8), // R_386_ / R_X86_64_RELATIVE
+            Architecture::Arm64 => Some(1027),                   // R_AARCH64_RELATIVE
+            Architecture::Arm => Some(23),                       // R_ARM_RELATIVE
+            Architecture::Mips | Architecture::Mips64 => None,
+        };
+        for (table, entsize, has_addend) in
+            [(table(rela), c.relasize, true), (table(rel), c.relsize, false)]
+        {
+            let Some((table_off, table)) = table else {
+                continue;
+            };
+            for (i, entry) in table.chunks_exact(entsize).enumerate() {
+                let addr = endian.read_uint(entry, 0, word);
+                let r_info = endian.read_uint(entry, word, word);
+                // `R_*_NONE` against no symbol does nothing, and is what the
+                // null entry heading a MIPS `.rel.dyn` is.
+                if r_info == 0 || !wanted(addr) {
+                    continue;
+                }
+                let r_type = if self.is_64() { r_info & 0xffff_ffff } else { r_info & 0xff };
+                let fill = match (Some(r_type) == relative, has_addend) {
+                    (true, true) => LoaderFill::BasePlusAddend {
+                        addend_off: table_off + i * entsize + 2 * word,
+                    },
+                    (true, false) => LoaderFill::BasePlusContents,
+                    (false, _) => LoaderFill::Other,
+                };
+                found.push(LoaderSlot { addr, fill });
+            }
+        }
+
+        // `DT_RELR` packs relative relocations as an address followed by
+        // bitmaps: an even word is the address of one relocated word, and each
+        // odd word after it flags which of the next `bits - 1` words are
+        // relocated too.
+        if let Some((_, table)) = table(relr) {
+            let bits = slot * 8;
+            let mut next = 0u64;
+            let mut push = |addr: u64| {
+                if wanted(addr) {
+                    found.push(LoaderSlot { addr, fill: LoaderFill::BasePlusContents });
+                }
+            };
+            for entry in table.chunks_exact(word) {
+                let entry = endian.read_uint(entry, 0, word);
+                if entry & 1 == 0 {
+                    push(entry);
+                    next = entry.wrapping_add(slot);
+                } else {
+                    for bit in (1..bits).filter(|bit| entry >> bit & 1 != 0) {
+                        push(next.wrapping_add((bit - 1) * slot));
+                    }
+                    next = next.wrapping_add((bits - 1) * slot);
+                }
+            }
+        }
+
+        found.sort_unstable_by_key(|s| s.addr);
+        Ok(found)
     }
 
     /// Verify that `[base, base + len)` does not collide with the target's own
