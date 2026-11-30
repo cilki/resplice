@@ -234,6 +234,68 @@ pub fn import_stub(
     Ok(Some(code))
 }
 
+/// The PLT stubs in `code` (a PLT section mapped at `addr`) that jump through
+/// a GOT slot, each as `(slot, stub)`: the slot's address, and the address a
+/// call to the import that slot belongs to should go to.
+///
+/// A PLT's stubs are not all one size. AArch64 ones are 16 bytes, but 24 when
+/// the linker adds a `bti c` landing pad (every input BTI-marked, or
+/// `-z force-bti`) or an `autia1716` (`-z pac-plt`); x86-64 ones built for IBT
+/// live in `.plt.sec` rather than `.plt`. Reading which slot each stub loads is
+/// what holds in all of them, so a caller binds an import's `JUMP_SLOT` by its
+/// `r_offset` and keeps the fixed-stride formula only for a PLT this does not
+/// recognise. The header's jump through the resolver's slot is reported too;
+/// no `JUMP_SLOT` names that slot, so it binds nothing.
+///
+/// - AArch64: `adrp x16, slot; ldr x17, [x16, #:lo12:slot]`, with the stub
+///   starting at a `bti c` right before the `adrp` if there is one. AArch64
+///   instructions are little-endian whatever the data byte order.
+/// - x86-64: `jmp *slot(%rip)` (`ff 25`) at the start of a 16-byte entry,
+///   or after its `endbr64`, with or without a `bnd` prefix.
+pub fn plt_stub_slots(arch: Architecture, addr: u64, code: &[u8]) -> Vec<(u64, u64)> {
+    let mut found = Vec::new();
+    match arch {
+        Architecture::Arm64 => {
+            const BTI_C: u32 = 0xd503_245f;
+            let insns: Vec<u32> = code
+                .chunks_exact(4)
+                .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+                .collect();
+            for (i, pair) in insns.windows(2).enumerate() {
+                let (adrp, ldr) = (pair[0], pair[1]);
+                // `adrp x16` and a 64-bit `ldr x17, [x16, #imm]`.
+                if adrp & 0x9f00_001f != 0x9000_0010 || ldr & 0xffc0_03ff != 0xf940_0211 {
+                    continue;
+                }
+                let pc = addr + i as u64 * 4;
+                let imm21 = (((adrp >> 5) & 0x7_ffff) << 2 | (adrp >> 29) & 3) as i64;
+                let page = (pc & !0xfff).wrapping_add((((imm21 << 43) >> 43) << 12) as u64);
+                let slot = page.wrapping_add(((ldr >> 10) & 0xfff) as u64 * 8);
+                let bti = i > 0 && insns[i - 1] == BTI_C;
+                found.push((slot, if bti { pc - 4 } else { pc }));
+            }
+        }
+        Architecture::X86_64 => {
+            const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
+            for (i, entry) in code.chunks_exact(16).enumerate() {
+                let at = match entry {
+                    [0xff, 0x25, ..] => 0,
+                    [e0, e1, e2, e3, 0xff, 0x25, ..] if [*e0, *e1, *e2, *e3] == ENDBR64 => 4,
+                    [e0, e1, e2, e3, 0xf2, 0xff, 0x25, ..] if [*e0, *e1, *e2, *e3] == ENDBR64 => 5,
+                    _ => continue,
+                };
+                let disp = i32::from_le_bytes(entry[at + 2..at + 6].try_into().unwrap());
+                let stub = addr + i as u64 * 16;
+                // The displacement is from the end of the six-byte `jmp`.
+                let slot = (stub + at as u64 + 6).wrapping_add(disp as i64 as u64);
+                found.push((slot, stub));
+            }
+        }
+        _ => {}
+    }
+    found
+}
+
 /// Whether the field this relocation writes holds an absolute address, as
 /// opposed to a displacement (or a slice of one) that a uniform shift of the
 /// whole image leaves unchanged.
@@ -795,6 +857,58 @@ mod tests {
         )
         .unwrap();
         endian.read_uint(&buf, 0, 4) as u32
+    }
+
+    /// Every PLT stub shape a linker emits reports the slot it jumps through
+    /// and where it starts; an entry that does not jump through a slot (an
+    /// IBT `.plt`'s lazy entry, which pushes an index for the resolver)
+    /// reports nothing, so its import is bound by the `.plt.sec` stub instead.
+    #[test]
+    fn plt_stub_slots_reads_each_stub_shape() {
+        let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+
+        // AArch64 `-z pac-plt` stubs, as GNU ld 2.46 lays them out at 0x7d0:
+        // adrp; ldr x17; add; autia1716; br x17; nop -- 24 bytes, no `bti c`.
+        let pac = words(&[
+            0x9000_0110, 0xf940_0211, 0x9100_0210, 0xd503_219f, 0xd61f_0220, 0xd503_201f,
+            0x9000_0110, 0xf940_0611, 0x9100_2210, 0xd503_219f, 0xd61f_0220, 0xd503_201f,
+        ]);
+        assert_eq!(
+            plt_stub_slots(Architecture::Arm64, 0x7d0, &pac),
+            [(0x2_0000, 0x7d0), (0x2_0008, 0x7e8)]
+        );
+        // The same with `bti c` in front: the stub starts at the landing pad.
+        let bti = words(&[
+            0xd503_245f, 0x9000_0110, 0xf940_0211, 0x9100_0210, 0xd61f_0220, 0xd503_201f,
+            0xd503_245f, 0x9000_0110, 0xf940_0611, 0x9100_2210, 0xd61f_0220, 0xd503_201f,
+        ]);
+        assert_eq!(
+            plt_stub_slots(Architecture::Arm64, 0x840, &bti),
+            [(0x2_0000, 0x840), (0x2_0008, 0x858)]
+        );
+
+        // x86-64, each entry 16 bytes at 0x1020 and jumping through 0x4000.
+        let jmp = |at: u64| ((0x4000 - (0x1020 + at + 6)) as i32).to_le_bytes();
+        let entry = |head: &[u8], at: u64| {
+            let mut e = head.to_vec();
+            e.extend(jmp(at));
+            e.resize(16, 0x90);
+            e
+        };
+        let endbr = [0xf3, 0x0f, 0x1e, 0xfa];
+        for (head, at) in [
+            (vec![0xff, 0x25], 0),                       // lazy `.plt`
+            ([&endbr[..], &[0xff, 0x25]].concat(), 4),       // `.plt.sec`
+            ([&endbr[..], &[0xf2, 0xff, 0x25]].concat(), 5), // `.plt.sec`, `bnd jmp`
+        ] {
+            let code = entry(&head, at);
+            assert_eq!(plt_stub_slots(Architecture::X86_64, 0x1020, &code), [(0x4000, 0x1020)]);
+        }
+        // An IBT `.plt` lazy entry: endbr64; push $0; bnd jmp .plt; nop.
+        let lazy = [
+            0xf3, 0x0f, 0x1e, 0xfa, 0x68, 0, 0, 0, 0, 0xf2, 0xe9, 0xe1, 0xff, 0xff, 0xff, 0x90,
+        ];
+        assert_eq!(plt_stub_slots(Architecture::X86_64, 0x1020, &lazy), []);
     }
 
     #[test]
