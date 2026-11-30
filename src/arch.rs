@@ -325,6 +325,23 @@ pub fn writes_absolute_address(arch: Architecture, r_type: RelocationType) -> bo
     }
 }
 
+/// The relocation that fills one whole pointer with `S + A` and nothing else:
+/// the form a `static` stores a reference or a function pointer in.
+///
+/// That is the one absolute reference a position-independent target can still
+/// carry, because it is exactly what an `R_*_RELATIVE` dynamic relocation of
+/// the target produces -- see [`crate::Binary::loader_slots`]. `None` for the
+/// rest, whose relative relocations are left alone: no target of theirs has
+/// been tried, and the 32-bit ones keep the addend in the word rather than in
+/// the relocation.
+pub fn pointer_reloc(arch: Architecture) -> Option<RelocationType> {
+    match arch {
+        Architecture::X86_64 => Some(R_X86_64_64),
+        Architecture::Arm64 => Some(R_AARCH64_ABS64),
+        _ => None,
+    }
+}
+
 /// True for `R_MIPS_HI16`, whose resolved value depends on the low half from a
 /// paired `R_MIPS_LO16` (only under the REL scheme, where the addend is stored
 /// in the instruction rather than carried explicitly).
