@@ -27,7 +27,9 @@ struct Cli {
     ///
     /// It must be aligned to the target's page size -- the largest `p_align` of
     /// its `PT_LOAD` segments, which is 64K on a typical aarch64 image rather
-    /// than 4K -- or the loader refuses the image outright.
+    /// than 4K -- or the loader refuses the image outright. A target whose
+    /// segments are not page-aligned at all (linked `-n` or `-N`) counts as
+    /// 64K on aarch64 and 4K elsewhere.
     ///
     /// It must be free: a base whose segment would share a page with one of the
     /// target's own `PT_LOAD` segments replaces that mapping instead of adding
