@@ -470,6 +470,30 @@ impl Architecture {
         }
     }
 
+    /// The page size to lay a segment out for when the target's own headers
+    /// do not give one (see [`Binary::load_align`]): the largest this
+    /// architecture's kernels run with, so the segment loads under all of
+    /// them.
+    ///
+    /// Only aarch64 is given more than [`PAGE`]. Its kernels run 4K, 16K and
+    /// 64K pages, and 64K is what its linkers lay an image out for unless
+    /// told otherwise. The
+    /// x86 family has 4K pages only. 32-bit ARM and MIPS are left at 4K on
+    /// purpose: a target of theirs with no page size in its headers is more
+    /// often a console or firmware image than a Linux program, nothing pages
+    /// it in, and a 4K-aligned `--inject-base` that works there must go on
+    /// being accepted.
+    fn max_page_size(self) -> u64 {
+        match self {
+            Architecture::Arm64 => 0x10000,
+            Architecture::X86
+            | Architecture::X86_64
+            | Architecture::Arm
+            | Architecture::Mips
+            | Architecture::Mips64 => PAGE,
+        }
+    }
+
     /// Whether this architecture uses 64-bit pointers.
     fn is_64(self) -> bool {
         matches!(
@@ -1339,7 +1363,8 @@ impl Binary {
     }
 
     /// The granularity the injected segment must be laid out at: the largest
-    /// `p_align` of any `PT_LOAD` in the target (never below [`PAGE`]).
+    /// `p_align` of any `PT_LOAD` in the target, when that is a page size at
+    /// all.
     ///
     /// This is the target's *maximum page size* — the granularity the linker
     /// aligned its segments to so the image loads under any page size the
@@ -1353,6 +1378,20 @@ impl Binary {
     ///   way crashes the dynamic loader before `main` even runs.
     /// - `p_vaddr ≡ p_offset (mod page size)` must hold, or the loader rejects
     ///   the image outright.
+    ///
+    /// A target does not have to say. One linked `-n` or `-N` (the usual way
+    /// to keep a freestanding static program small) is not laid out for
+    /// demand paging, and its `PT_LOAD` carries the alignment of its sections
+    /// instead: a `p_align` of 8, at the file offset the headers happen to
+    /// end at. That still loads, under any page size, as long as it is the
+    /// only segment. The one added here is then the first thing in the image
+    /// a page size matters to, so it is laid out for the largest one the
+    /// architecture's kernels run -- what the linker would have used, see
+    /// [`Architecture::max_page_size`]. Falling back to 4K instead gave the
+    /// injected segment of an aarch64 target `p_offset` 0x1000 and `p_vaddr`
+    /// 0x402000. A 64K kernel cannot map that, so it killed the patched
+    /// program with `SIGSEGV` before its first instruction, after a splice
+    /// reported as applied.
     fn load_align(&self) -> Result<u64> {
         use goblin::elf::program_header::PT_LOAD;
         let declared = self
@@ -1360,9 +1399,11 @@ impl Binary {
             .iter()
             .filter(|ph| ph.p_type == PT_LOAD && ph.p_align.is_power_of_two())
             .map(|ph| ph.p_align)
-            .max()
-            .unwrap_or(PAGE);
-        Ok(declared.max(PAGE))
+            .max();
+        Ok(match declared {
+            Some(align) if align >= PAGE => align,
+            _ => self.arch.max_page_size(),
+        })
     }
 
     /// The base virtual address the injected segment will be mapped at.
@@ -2912,6 +2953,51 @@ mod tests {
             base % align,
             "p_vaddr {base:#x} and p_offset {p_offset:#x} must be congruent mod {align:#x}"
         );
+    }
+
+    /// A target whose headers give no page size gets its injected segment laid
+    /// out for the largest one its architecture runs, not for 4K.
+    ///
+    /// The phdr is the one `ld -N` writes for a freestanding aarch64 program:
+    /// one `PT_LOAD` at the file offset the headers end at, `p_align` 8. Its
+    /// injected segment used to go to file offset 0x1000 and address 0x402000,
+    /// which a 64K kernel -- where the offset and the address have to agree
+    /// modulo 64K, and the address may not share a 64K page with the image --
+    /// refuses to map, killing the patched program in `execve`.
+    #[test]
+    fn injected_segment_of_a_target_declaring_no_page_size() {
+        use goblin::elf::program_header::PT_LOAD;
+        let phdrs: [Phdr; 1] = [(PT_LOAD as u64, 0xb0, 0x4000b0, 0x158, 7, 8)];
+        let make = |arch| craft_injectable(Endian::Little, arch, 0x400, &phdrs);
+
+        let mut bin = make(Architecture::Arm64);
+        let page = 0x10000u64;
+        let base = bin.injected_base().unwrap();
+        assert_eq!(base % page, 0, "base {base:#x} not aligned to {page:#x}");
+        assert!(base >= 0x400208 + page, "base {base:#x} shares a page with the image");
+
+        // A pinned base is held to the same page size.
+        bin.set_injected_base(Some(0x40_2000));
+        let err = bin.injected_base().unwrap_err().to_string();
+        assert!(err.contains("page size (0x10000)"), "{err}");
+        bin.set_injected_base(None);
+
+        bin.inject_segment(base, &PAYLOAD).unwrap();
+        let l = &ELF64;
+        let po = injected_phdr(&bin, base, &PAYLOAD);
+        let field = |f| bin.endian().read_uint(bin.data(), po + f, l.word);
+        assert_eq!(field(l.p_align), page);
+        assert_eq!(field(l.p_offset) % page, base % page);
+
+        // Elsewhere 4K stays the fallback: x86-64 has no other page size, and
+        // a MIPS target like this is a console image whose segment is placed
+        // by hand, at an address that only has to be 4K-aligned.
+        for arch in [Architecture::X86_64, Architecture::Mips] {
+            let mut bin = make(arch);
+            assert_eq!(bin.injected_base().unwrap(), 0x402000, "{arch:?}");
+            bin.set_injected_base(Some(0x40_3000));
+            assert_eq!(bin.injected_base().unwrap(), 0x403000, "{arch:?}");
+        }
     }
 
     /// Address translation and segment layout read the program-header table

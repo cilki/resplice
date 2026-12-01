@@ -448,6 +448,56 @@ testSpliceTrampolinesWhenOversized() {
 	[ "$("$fixture/prog.patched")" = "2107" ]
 }
 
+## A target whose headers give no page size: a freestanding static program
+## linked `-N`, the usual way to keep one small. The linker does not lay such an
+## image out for demand paging, so its one `PT_LOAD` has the alignment of its
+## sections (8) and starts wherever the headers end.
+##
+## The injected segment is the first thing in it a page size matters to, and it
+## used to be laid out for 4K whatever the architecture. On an aarch64 kernel
+## with 64K pages that is an offset and an address the kernel cannot map
+## together: `resplice` reported the splice applied, and the patched program
+## was killed by SIGSEGV before its first instruction.
+##
+## There is no libc here to print with, so the program reports through its exit
+## status.
+testSpliceTargetLinkedWithoutPageAlignment() {
+	newFixture
+	writeComputeAsm 32
+	local start
+	case "$(uname -m)" in
+	x86_64 | i?86) start='mov $1, %edi; call compute; mov %eax, %edi; mov $60, %eax; syscall' ;;
+	*) start='mov w0, #1; bl compute; mov x8, #93; svc #0' ;;
+	esac
+	printf '%s\n' '.text' '.globl _start' '_start:' "$start" > "$fixture/start.s"
+	cc -nostdlib -static -Wl,-N -o "$fixture/prog" "$fixture/start.s" "$fixture/compute.s"
+	# Guard the premise: no segment of the target is aligned to a page.
+	readelf -lW "$fixture/prog" | awk '$1=="LOAD" && strtonum($NF) >= 4096 { exit 1 }'
+
+	local rc=0
+	"$fixture/prog" || rc=$?
+	[ "$rc" = "41" ]
+
+	symRange compute
+
+	# The table is what needs a segment injected: TABLE[1 & 3] = 42.
+	{
+		printf 'use resplice_macros::Splice;\n'
+		printf 'static TABLE: [i32; 4] = [40, 42, 44, 46];\n'
+		printf '#[Splice(begin = %d, end = %d)]\n' "$va" "$end"
+		printf 'pub extern "C" fn compute(i: i32) -> i32 {\n'
+		printf '    unsafe { *TABLE.get_unchecked((i & 3) as usize) }\n'
+		printf '}\n'
+	} > "$fixture/src/lib.rs"
+	buildFixture
+
+	applySplices
+	[ "$(readelf -lW "$fixture/prog.patched" | grep -c '^ *LOAD')" = "2" ]
+	rc=0
+	"$fixture/prog.patched" || rc=$?
+	[ "$rc" = "42" ]
+}
+
 ## A `#[Splice]` on a `static`: its initializer bytes replace a data range of
 ## the target byte-for-byte, with no code involved anywhere. The target is plain
 ## C here -- nothing architecture-specific is needed to put a table in

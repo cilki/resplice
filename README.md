@@ -424,8 +424,10 @@ resplice --inject-base 0x1c0000 ./original-binary ./lib.rlib ./patched-binary
 
 The address must be aligned to the target's page size — the largest `p_align`
 among its `PT_LOAD` segments, which is 64K for a typical aarch64 image rather
-than 4K. `resplice` rejects a misaligned base instead of emitting a binary the
-loader would refuse, and likewise rejects a base that is aligned but not free —
+than 4K. (A target whose segments are not page-aligned at all, such as one
+linked `-n` or `-N`, counts as 64K on aarch64 and 4K elsewhere.) `resplice`
+rejects a misaligned base instead of emitting a binary the loader would refuse,
+and likewise rejects a base that is aligned but not free —
 one whose segment would be mapped over the target's own image, which the loader
 either refuses outright or loads into a program with its code overwritten:
 
