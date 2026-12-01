@@ -3350,8 +3350,9 @@ mod tests {
 
     /// An rlib whose splice is a call to `callee` and a return, `callee` being
     /// left undefined for the target to provide: `call rel32; ret` with
-    /// `r_type` on the call's field, or `bl; ret` (`R_AARCH64_CALL26`) for
-    /// `aarch64`.
+    /// `r_type` on the call's field, or for `aarch64` the branch `r_type`
+    /// belongs on and a `ret` -- `bl` (`R_AARCH64_CALL26`), `cbz w0`
+    /// (`R_AARCH64_CONDBR19`) or `tbz w0, #0` (`R_AARCH64_TSTBR14`).
     fn build_rlib_call(aarch64: bool, callee: &str, r_type: RelocationType) -> Vec<u8> {
         use object::write::{Object, Relocation, Symbol, SymbolSection as WSection};
         use object::{
@@ -3361,7 +3362,12 @@ mod tests {
 
         // (architecture, code, offset of the call's field, addend)
         let (arch, code, offset, addend): (_, &[u8], _, _) = if aarch64 {
-            (Architecture::Aarch64, &[0, 0, 0, 0x94, 0xc0, 0x03, 0x5f, 0xd6], 0, 0)
+            let code: &[u8] = match r_type {
+                object::elf::R_AARCH64_CONDBR19 => &[0, 0, 0, 0x34, 0xc0, 0x03, 0x5f, 0xd6],
+                object::elf::R_AARCH64_TSTBR14 => &[0, 0, 0, 0x36, 0xc0, 0x03, 0x5f, 0xd6],
+                _ => &[0, 0, 0, 0x94, 0xc0, 0x03, 0x5f, 0xd6],
+            };
+            (Architecture::Aarch64, code, 0, 0)
         } else {
             (Architecture::X86_64, &[0xe8, 0, 0, 0, 0, 0xc3], 1, -4)
         };
@@ -4527,6 +4533,11 @@ mod tests {
     /// imports", though `nm -D` lists it. It has to go through a stub in the
     /// injected segment that jumps to whatever that slot holds, addressed
     /// PC-relatively so a position-independent target needs nothing more.
+    ///
+    /// On aarch64 that holds for every instruction that branches to a symbol,
+    /// not only `bl`: hand-written assembly tail-calls an import from a `cbz`
+    /// or a `tbz` as readily, and the stub is as much somewhere to branch to
+    /// for those.
     #[test]
     fn test_link_rlib_calls_a_got_only_import_through_a_stub() {
         let pie = |mut d: Vec<u8>| {
@@ -4535,17 +4546,28 @@ mod tests {
         };
         let word = |d: &[u8], at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
 
-        for target in [crafted_target_aarch64(), pie(crafted_target_aarch64())] {
+        // (relocation, the instruction's fixed bits and their value, then the
+        // position and width of the immediate that counts instructions)
+        let branches = [
+            (object::elf::R_AARCH64_CALL26, 0xfc00_0000u32, 0x9400_0000u32, 0, 26), // bl
+            (object::elf::R_AARCH64_CONDBR19, 0xff00_001f, 0x3400_0000, 5, 19), // cbz w0
+            (object::elf::R_AARCH64_TSTBR14, 0xfff8_001f, 0x3600_0000, 5, 14), // tbz w0, #0
+        ];
+        for (target, (r_type, fixed, opcode, shift, bits)) in
+            [crafted_target_aarch64(), pie(crafted_target_aarch64())]
+                .into_iter()
+                .flat_map(|target| branches.map(|branch| (target.clone(), branch)))
+        {
             let target = with_got_slot(target, "puts", None);
-            let rlib = build_rlib_call(true, "puts", object::elf::R_AARCH64_CALL26);
+            let rlib = build_rlib_call(true, "puts", r_type);
             let (bin, applied) = run_link_on(&target, "rlib_stub_a64", &rlib);
             assert_eq!(applied.len(), 1);
             let d = bin.data();
 
-            let bl = word(d, 0x1000);
-            assert_eq!(bl & 0xfc00_0000, 0x9400_0000, "BL opcode");
-            let imm26 = (((bl & 0x03ff_ffff) as i32) << 6) >> 6;
-            let stub_va = (SPLICE_VA as i64 + imm26 as i64 * 4) as u64;
+            let branch = word(d, 0x1000);
+            assert_eq!(branch & fixed, opcode, "relocation type {}: opcode", r_type.0);
+            let imm = (((branch >> shift) as i32) << (32 - bits)) >> (32 - bits);
+            let stub_va = (SPLICE_VA as i64 + imm as i64 * 4) as u64;
             assert!(stub_va >= INJECT_BASE, "the call does not go to the injected segment");
             let stub = bin.va_to_offset(stub_va).unwrap();
 

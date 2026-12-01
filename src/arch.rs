@@ -12,9 +12,11 @@ use crate::Architecture;
 use anyhow::{anyhow, bail, Result};
 use object::elf::{
     R_AARCH64_ABS32, R_AARCH64_ABS64, R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_GOT_PAGE,
-    R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_CALL26, R_AARCH64_JUMP26, R_AARCH64_LD64_GOT_LO12_NC,
-    R_AARCH64_LDST128_ABS_LO12_NC, R_AARCH64_LDST16_ABS_LO12_NC, R_AARCH64_LDST32_ABS_LO12_NC,
-    R_AARCH64_LDST64_ABS_LO12_NC, R_AARCH64_LDST8_ABS_LO12_NC, R_AARCH64_PREL32, R_AARCH64_PREL64,
+    R_AARCH64_ADR_PREL_LO21, R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_CALL26, R_AARCH64_CONDBR19,
+    R_AARCH64_JUMP26, R_AARCH64_LD64_GOT_LO12_NC, R_AARCH64_LDST128_ABS_LO12_NC,
+    R_AARCH64_LDST16_ABS_LO12_NC, R_AARCH64_LDST32_ABS_LO12_NC, R_AARCH64_LDST64_ABS_LO12_NC,
+    R_AARCH64_LDST8_ABS_LO12_NC, R_AARCH64_LD_PREL_LO19, R_AARCH64_PREL32, R_AARCH64_PREL64,
+    R_AARCH64_TSTBR14,
     R_ARM_ABS32, R_ARM_CALL, R_ARM_GOT_PREL, R_ARM_JUMP24, R_ARM_MOVT_ABS, R_ARM_MOVW_ABS_NC,
     R_ARM_PC24, R_ARM_REL32, R_MIPS_26, R_MIPS_32, R_MIPS_64, R_MIPS_HI16, R_MIPS_LO16, R_MIPS_PC16,
     R_X86_64_32, R_X86_64_32S, R_X86_64_64, R_X86_64_GOTPCREL, R_X86_64_GOTPCRELX, R_X86_64_PC32,
@@ -183,10 +185,15 @@ pub fn relax_got(
 ///
 /// Only the types an instruction that can do nothing else carries: x86-64's
 /// `PC32` is also what a `lea` of a symbol's address has, so it is not one.
+/// aarch64's conditional branches (`b.cond`, `cbz`, `tbz`) are: hand-written
+/// assembly can tail-call an import from one as well as from a `b`.
 pub fn is_branch(arch: Architecture, r_type: RelocationType) -> bool {
     match arch {
         Architecture::X86_64 => r_type == R_X86_64_PLT32,
-        Architecture::Arm64 => matches!(r_type, R_AARCH64_CALL26 | R_AARCH64_JUMP26),
+        Architecture::Arm64 => matches!(
+            r_type,
+            R_AARCH64_CALL26 | R_AARCH64_JUMP26 | R_AARCH64_CONDBR19 | R_AARCH64_TSTBR14
+        ),
         _ => false,
     }
 }
@@ -391,6 +398,9 @@ fn does_not_fit(kind: &str, value: i128, field: &str) -> anyhow::Error {
 const TOO_FAR: &str = "The symbol is too far from the relocated site -- when either \
      of them is in the injected segment, choose an --inject-base closer to the splice";
 
+/// What to write in place of a conditional branch that cannot reach.
+const BRANCH_OVER_B: &str = "the opposite test branching over a `b`, which reaches ±128MB";
+
 /// `value` in hex with its sign, for an error message.
 ///
 /// `{:#x}` formats a negative integer as its two's complement, so a reference
@@ -507,6 +517,18 @@ pub fn apply(
     }
 }
 
+/// Add, to the range refusal of one of aarch64's short-reach instructions, the
+/// instruction to write instead.
+///
+/// rustc never aims one of these at another section, so a reference through
+/// one comes from hand-written assembly, and its author picks the instruction.
+/// That matters because `--inject-base`, the remedy every range refusal names,
+/// often cannot help here: a `tbz` reaches ±32KB, and the nearest free page of
+/// a target laid out for 64K pages is further than that from most of its code.
+fn short_reach(e: anyhow::Error, wider: &str) -> anyhow::Error {
+    anyhow!("{e}, or reach the symbol with an instruction of longer range: {wider}")
+}
+
 fn unsupported(arch: &str, r_type: RelocationType) -> anyhow::Error {
     anyhow!("unsupported {arch} relocation type {}", r_type.0)
 }
@@ -613,8 +635,51 @@ fn apply_aarch64(
             let imm26 = branch_imm(s as i64 + a - p as i64, 26, "aarch64 branch")?;
             patch_insn(endian, buf, off, 0x03ff_ffff, imm26);
         }
-        // ADRP: page offset of (S + A) relative to the page of P, imm21 split
-        // into immlo (bits 30:29) and immhi (bits 23:5).
+        // The other instructions that take a label. rustc reaches another
+        // section through `bl`/`b` and `adrp` only, so these come from
+        // hand-written assembly -- a `naked_asm!` wrapper that tests an
+        // argument and tail-calls a helper (`cbz w0, {imp}`), or takes the
+        // address of a `static` with `adr` -- which the assembler leaves for
+        // the linker exactly as it does a `bl`.
+        //
+        // b.cond, cbz, cbnz: imm19 in bits 23:5, counting instructions.
+        R_AARCH64_CONDBR19 => {
+            let imm19 = branch_imm(s as i64 + a - p as i64, 19, "aarch64 conditional branch")
+                .map_err(|e| short_reach(e, BRANCH_OVER_B))?;
+            patch_insn(endian, buf, off, 0x7ffff << 5, imm19 << 5);
+        }
+        // tbz, tbnz: imm14 in bits 18:5, counting instructions.
+        R_AARCH64_TSTBR14 => {
+            let imm14 = branch_imm(s as i64 + a - p as i64, 14, "aarch64 test-and-branch")
+                .map_err(|e| short_reach(e, BRANCH_OVER_B))?;
+            patch_insn(endian, buf, off, 0x3fff << 5, imm14 << 5);
+        }
+        // `ldr xN, sym`, the load of a PC-relative literal: the field of a
+        // conditional branch, counting 4-byte words.
+        R_AARCH64_LD_PREL_LO19 => {
+            let imm19 = branch_imm(s as i64 + a - p as i64, 19, "aarch64 literal load")
+                .map_err(|e| {
+                    short_reach(e, "`adrp` and a load from `:lo12:` of it, which reach ±4GB")
+                })?;
+            patch_insn(endian, buf, off, 0x7ffff << 5, imm19 << 5);
+        }
+        // ADR: ADRP's immediate, holding the byte displacement itself rather
+        // than a page count.
+        R_AARCH64_ADR_PREL_LO21 => {
+            let x = s as i64 + a - p as i64;
+            if !(-(1 << 20)..(1 << 20)).contains(&x) {
+                return Err(short_reach(
+                    anyhow!(
+                        "aarch64 ADR displacement {} is out of reach of its 21-bit \
+                         immediate (±0x100000 bytes). {TOO_FAR}",
+                        signed_hex(x.into())
+                    ),
+                    "`adrp` and an `add` of `:lo12:`, which reach ±4GB",
+                ));
+            }
+            adr_imm(endian, buf, off, x);
+        }
+        // ADRP: page offset of (S + A) relative to the page of P.
         R_AARCH64_ADR_PREL_PG_HI21 => {
             let x = page(s as i64 + a) - page(p as i64);
             adrp(endian, buf, off, x)?;
@@ -666,11 +731,17 @@ fn adrp(endian: Endian, buf: &mut [u8], off: usize, x: i64) -> Result<()> {
             signed_hex(x.into())
         );
     }
-    let imm = (x >> 12) as u32 & 0x1f_ffff; // 21-bit
+    adr_imm(endian, buf, off, x >> 12);
+    Ok(())
+}
+
+/// Write the low 21 bits of `imm` into the immediate of the ADR or ADRP at
+/// `off`, which both split it into immlo (bits 30:29) and immhi (bits 23:5).
+fn adr_imm(endian: Endian, buf: &mut [u8], off: usize, imm: i64) {
+    let imm = imm as u32 & 0x1f_ffff;
     let immlo = imm & 0x3;
     let immhi = (imm >> 2) & 0x7ffff;
     patch_insn(endian, buf, off, (0x3 << 29) | (0x7ffff << 5), (immlo << 29) | (immhi << 5));
-    Ok(())
 }
 
 fn apply_arm(
@@ -1167,6 +1238,94 @@ mod tests {
         let mut buf = [0u8; 8];
         apply(a, le, R_AARCH64_ABS64, &mut buf, 0, 0x1234, 8, 0, None, false, None).unwrap();
         assert_eq!(le.read_uint(&buf, 0, 8), 0x123c);
+    }
+
+    /// The instructions hand-written assembly aims at a symbol, beyond the
+    /// `bl`/`b` and `adrp` rustc itself uses: a `naked_asm!` splice that tests
+    /// an argument and branches to a helper, or takes the address of a
+    /// `static` with `adr`. Each was refused as "unsupported aarch64
+    /// relocation type 274" (or 273, 279, 280), though any linker resolves
+    /// them. Each expected word is what GNU `as` assembles for the same
+    /// instruction over the same distance (`cbz w0, .-0x40`, and so on).
+    #[test]
+    fn aarch64_label_instructions_are_encoded() {
+        let a = Architecture::Arm64;
+        let le = Endian::Little;
+        let cases = [
+            // cbz w0, 0x420000
+            (R_AARCH64_CONDBR19, 0x3400_0000, 0x42_0000, 0x42_0040, 0x34ff_fe00),
+            // b.gt 0x420008
+            (R_AARCH64_CONDBR19, 0x5400_000c, 0x42_0008, 0x42_0048, 0x54ff_fe0c),
+            // tbnz w0, #0, 0x420010
+            (R_AARCH64_TSTBR14, 0x3700_0000, 0x42_0010, 0x42_004c, 0x3707_fe20),
+            // tbnz w0, #30, 0x420010 -- the bit number sits in bits 23:19,
+            // directly above the immediate, and has to survive it.
+            (R_AARCH64_TSTBR14, 0x37f0_0000, 0x42_0010, 0x42_004c, 0x37f7_fe20),
+            // ldr x1, 0x420018
+            (R_AARCH64_LD_PREL_LO19, 0x5800_0001, 0x42_0018, 0x42_0050, 0x58ff_fe41),
+            // adr x0, 0x420020 -- forwards, and by a distance that is not a
+            // multiple of four, so both halves of the immediate are in use.
+            (R_AARCH64_ADR_PREL_LO21, 0x1000_0000, 0x42_0020, 0x40_00cc, 0x100f_faa0),
+            (R_AARCH64_ADR_PREL_LO21, 0x1000_0000, 0x40_00cf, 0x40_00cc, 0x7000_0000),
+        ];
+        for (r_type, base, s, p, want) in cases {
+            let got = insn(a, le, r_type, base, s, 0, p, None, false, None);
+            assert_eq!(got, want, "relocation type {}: got {got:#010x}", r_type.0);
+        }
+        // The addend is part of the address, as for every RELA relocation.
+        assert_eq!(
+            insn(a, le, R_AARCH64_CONDBR19, 0x3400_0000, 0x42_0000, 8, 0x42_0000, None, false, None),
+            0x3400_0040
+        );
+    }
+
+    /// Their reach is far shorter than a `bl`'s -- ±1MB, and ±32KB for
+    /// `tbz`/`tbnz` -- so the injected segment is often out of it. A reference
+    /// that is gets refused at the first byte past the range rather than
+    /// wrapped into it, and since the instruction was written by hand, the
+    /// refusal names the one to write instead: `--inject-base` cannot bring a
+    /// free page within 32KB of most code.
+    #[test]
+    fn aarch64_label_instructions_out_of_reach_name_a_wider_one() {
+        let a = Architecture::Arm64;
+        let le = Endian::Little;
+        let p = 0x40_0000u64;
+        let apply_at = |r_type, displacement: i64| {
+            let mut buf = [0u8; 4];
+            let s = p.wrapping_add_signed(displacement);
+            apply(a, le, r_type, &mut buf, 0, s, 0, p, None, false, None).map_err(|e| {
+                assert_eq!(buf, [0u8; 4], "field was written anyway");
+                e.to_string()
+            })
+        };
+
+        // (type, last displacement forwards, first one out of reach, remedy)
+        let cases = [
+            (R_AARCH64_CONDBR19, 0xf_fffc, 0x10_0000, "branching over a `b`"),
+            (R_AARCH64_TSTBR14, 0x7ffc, 0x8000, "branching over a `b`"),
+            (R_AARCH64_LD_PREL_LO19, 0xf_fffc, 0x10_0000, "`adrp` and a load"),
+            (R_AARCH64_ADR_PREL_LO21, 0xf_ffff, 0x10_0000, "`adrp` and an `add`"),
+        ];
+        for (r_type, last, beyond, remedy) in cases {
+            let t = r_type.0;
+            apply_at(r_type, last).unwrap_or_else(|e| panic!("type {t} at {last:#x}: {e}"));
+            // The range is asymmetric: one more step backwards than forwards.
+            apply_at(r_type, -beyond).unwrap_or_else(|e| panic!("type {t} at -{beyond:#x}: {e}"));
+            for d in [beyond, -beyond - 4] {
+                let e = apply_at(r_type, d).expect_err("out of reach");
+                assert!(e.contains("out of reach"), "type {t}: {e:?}");
+                assert!(e.contains(&format!(" {} ", signed_hex(d.into()))), "type {t}: {e:?}");
+                assert!(e.contains("--inject-base"), "type {t}: {e:?}");
+                assert!(e.contains(remedy), "type {t}: {e:?}");
+            }
+        }
+
+        // A branch or a literal load counts 4-byte units; `adr` counts bytes.
+        for r_type in [R_AARCH64_CONDBR19, R_AARCH64_TSTBR14, R_AARCH64_LD_PREL_LO19] {
+            let e = apply_at(r_type, 0x102).expect_err("misaligned");
+            assert!(e.contains("not 4-byte aligned"), "type {}: {e:?}", r_type.0);
+        }
+        apply_at(R_AARCH64_ADR_PREL_LO21, 0x102).unwrap();
     }
 
     #[test]
