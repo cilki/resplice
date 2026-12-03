@@ -15,8 +15,13 @@ use object::elf::{
     R_AARCH64_ADR_PREL_LO21, R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_CALL26, R_AARCH64_CONDBR19,
     R_AARCH64_JUMP26, R_AARCH64_LD64_GOT_LO12_NC, R_AARCH64_LDST128_ABS_LO12_NC,
     R_AARCH64_LDST16_ABS_LO12_NC, R_AARCH64_LDST32_ABS_LO12_NC, R_AARCH64_LDST64_ABS_LO12_NC,
-    R_AARCH64_LDST8_ABS_LO12_NC, R_AARCH64_LD_PREL_LO19, R_AARCH64_PREL32, R_AARCH64_PREL64,
-    R_AARCH64_TSTBR14,
+    R_AARCH64_LDST8_ABS_LO12_NC, R_AARCH64_LD_PREL_LO19, R_AARCH64_MOVW_PREL_G0,
+    R_AARCH64_MOVW_PREL_G0_NC, R_AARCH64_MOVW_PREL_G1, R_AARCH64_MOVW_PREL_G1_NC,
+    R_AARCH64_MOVW_PREL_G2, R_AARCH64_MOVW_PREL_G2_NC, R_AARCH64_MOVW_PREL_G3,
+    R_AARCH64_MOVW_SABS_G0, R_AARCH64_MOVW_SABS_G1, R_AARCH64_MOVW_SABS_G2,
+    R_AARCH64_MOVW_UABS_G0, R_AARCH64_MOVW_UABS_G0_NC, R_AARCH64_MOVW_UABS_G1,
+    R_AARCH64_MOVW_UABS_G1_NC, R_AARCH64_MOVW_UABS_G2, R_AARCH64_MOVW_UABS_G2_NC,
+    R_AARCH64_MOVW_UABS_G3, R_AARCH64_PREL32, R_AARCH64_PREL64, R_AARCH64_TSTBR14,
     R_ARM_ABS32, R_ARM_CALL, R_ARM_GOT_PREL, R_ARM_JUMP24, R_ARM_MOVT_ABS, R_ARM_MOVW_ABS_NC,
     R_ARM_PC24, R_ARM_REL32, R_MIPS_26, R_MIPS_32, R_MIPS_64, R_MIPS_HI16, R_MIPS_LO16, R_MIPS_PC16,
     R_X86_64_32, R_X86_64_32S, R_X86_64_64, R_X86_64_GOTPCREL, R_X86_64_GOTPCRELX, R_X86_64_PC32,
@@ -323,7 +328,13 @@ pub fn writes_absolute_address(arch: Architecture, r_type: RelocationType) -> bo
         Architecture::X86 | Architecture::X86_64 => {
             matches!(r_type, R_X86_64_64 | R_X86_64_32 | R_X86_64_32S)
         }
-        Architecture::Arm64 => matches!(r_type, R_AARCH64_ABS64 | R_AARCH64_ABS32),
+        // A `movz`/`movk` sequence over `:abs_g*:` spells an address out 16
+        // bits at a time, and is as absolute as the word it adds up to; the
+        // `:prel_g*:` forms spell out a displacement.
+        Architecture::Arm64 => {
+            matches!(r_type, R_AARCH64_ABS64 | R_AARCH64_ABS32)
+                || movw(r_type).is_some_and(|m| !m.pc_relative)
+        }
         Architecture::Arm => matches!(r_type, R_ARM_ABS32 | R_ARM_MOVW_ABS_NC | R_ARM_MOVT_ABS),
         Architecture::Mips | Architecture::Mips64 => matches!(
             r_type,
@@ -714,8 +725,138 @@ fn apply_aarch64(
             let imm = (((g as i64 + a) & 0xff8) as u32) >> 3;
             patch_insn(endian, buf, off, 0xfff << 10, imm << 10);
         }
-        other => return Err(unsupported("aarch64", other)),
+        other => match movw(other) {
+            Some(m) => apply_movw(endian, other, m, buf, off, s, a, p)?,
+            None => return Err(unsupported("aarch64", other)),
+        },
     }
+    Ok(())
+}
+
+/// What one of aarch64's `MOVW` relocations puts in the 16-bit immediate of a
+/// `movz`, `movn` or `movk`: one 16-bit group of a value that a sequence of
+/// them builds in a register, which is how assembly loads an address without a
+/// literal pool or an `adrp`.
+///
+/// ```text
+/// movz x9, #:abs_g2:sym       // bits 47:32, and the register's other bits zero
+/// movk x9, #:abs_g1_nc:sym    // bits 31:16
+/// movk x9, #:abs_g0_nc:sym    // bits 15:0
+/// ```
+///
+/// rustc builds an address with `adrp`, so these come from hand-written
+/// assembly (`naked_asm!`, `global_asm!`), and were refused as an unsupported
+/// relocation type.
+#[derive(Clone, Copy)]
+struct Movw {
+    /// Which group of the value the immediate holds: bits `16 * group` up.
+    group: u32,
+    /// Whether the value is the displacement `S + A - P` (`:prel_g*:`) rather
+    /// than the address `S + A` (`:abs_g*:`).
+    pc_relative: bool,
+    range: MovwRange,
+}
+
+/// What the value has to fit for the sequence to have built all of it. The
+/// group a check is on is the highest of its sequence, so the check is that
+/// nothing is left above it.
+#[derive(Clone, Copy, PartialEq)]
+enum MovwRange {
+    /// Unsigned, on a `movz`: every higher bit is zero.
+    Unsigned,
+    /// Signed, on a `movz` or `movn`: every higher bit is a copy of the sign,
+    /// and the relocation picks the opcode by it -- `movz` for a value that is
+    /// not negative, and `movn` (which writes the complement of its immediate
+    /// and sets every other bit) with the group complemented for one that is.
+    Signed,
+    /// `_NC`, on the `movk` of a lower group: unchecked.
+    Unchecked,
+}
+
+fn movw(r_type: RelocationType) -> Option<Movw> {
+    use MovwRange::{Signed, Unchecked, Unsigned};
+    let (group, pc_relative, range) = match r_type {
+        R_AARCH64_MOVW_UABS_G0 => (0, false, Unsigned),
+        R_AARCH64_MOVW_UABS_G0_NC => (0, false, Unchecked),
+        R_AARCH64_MOVW_UABS_G1 => (1, false, Unsigned),
+        R_AARCH64_MOVW_UABS_G1_NC => (1, false, Unchecked),
+        R_AARCH64_MOVW_UABS_G2 => (2, false, Unsigned),
+        R_AARCH64_MOVW_UABS_G2_NC => (2, false, Unchecked),
+        R_AARCH64_MOVW_UABS_G3 => (3, false, Unsigned),
+        R_AARCH64_MOVW_SABS_G0 => (0, false, Signed),
+        R_AARCH64_MOVW_SABS_G1 => (1, false, Signed),
+        R_AARCH64_MOVW_SABS_G2 => (2, false, Signed),
+        R_AARCH64_MOVW_PREL_G0 => (0, true, Signed),
+        R_AARCH64_MOVW_PREL_G0_NC => (0, true, Unchecked),
+        R_AARCH64_MOVW_PREL_G1 => (1, true, Signed),
+        R_AARCH64_MOVW_PREL_G1_NC => (1, true, Unchecked),
+        R_AARCH64_MOVW_PREL_G2 => (2, true, Signed),
+        R_AARCH64_MOVW_PREL_G2_NC => (2, true, Unchecked),
+        R_AARCH64_MOVW_PREL_G3 => (3, true, Signed),
+        _ => return None,
+    };
+    Some(Movw { group, pc_relative, range })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_movw(
+    endian: Endian,
+    r_type: RelocationType,
+    m: Movw,
+    buf: &mut [u8],
+    off: usize,
+    s: u64,
+    a: i64,
+    p: u64,
+) -> Result<()> {
+    let x = if m.pc_relative {
+        (s as i64).wrapping_add(a).wrapping_sub(p as i64)
+    } else {
+        s.wrapping_add(a as u64) as i64
+    };
+    // The groups up to and including this one hold `bits` bits between them.
+    // Group 3 reaches the top of the register, so nothing can be left over.
+    let bits = 16 * (m.group + 1);
+    let (fits, shown) = match m.range {
+        MovwRange::Unsigned => ((x as u64 as u128) >> bits == 0, x as u64 as i128),
+        MovwRange::Signed => ((-(1i128 << bits)..1i128 << bits).contains(&x.into()), x.into()),
+        MovwRange::Unchecked => (true, 0),
+    };
+    if !fits {
+        let (what, op) = if m.pc_relative {
+            ("PC-relative displacement", "prel")
+        } else {
+            ("absolute address", "abs")
+        };
+        bail!(
+            "{what} {} does not fit in {bits} bits, which relocation type {} requires \
+             of it: group {group} is the highest its `movz`/`movk` sequence loads, so \
+             the bits above it would be lost. Start the sequence one group higher -- \
+             `movz xN, #:{op}_g{above}:sym` -- and load this group with a `movk` and \
+             the unchecked `#:{op}_g{group}_nc:sym`",
+            signed_hex(shown),
+            r_type.0,
+            group = m.group,
+            above = m.group + 1,
+        );
+    }
+
+    let mut mask = 0xffff << 5;
+    let mut value = 0;
+    let mut v = x;
+    // Bits 30:29 are the opcode: 00 `movn`, 10 `movz`, 11 `movk`. A signed
+    // relocation chooses between the first two; a `movk` keeps its opcode.
+    let insn = endian.read_uint(buf, off, 4) as u32;
+    if m.range == MovwRange::Signed && insn & (1 << 29) == 0 {
+        mask |= 1 << 30;
+        if x < 0 {
+            v = !x;
+        } else {
+            value |= 1 << 30;
+        }
+    }
+    value |= ((v as u64 >> (16 * m.group)) as u32 & 0xffff) << 5;
+    patch_insn(endian, buf, off, mask, value);
     Ok(())
 }
 
@@ -1328,6 +1469,139 @@ mod tests {
         apply_at(R_AARCH64_ADR_PREL_LO21, 0x102).unwrap();
     }
 
+    /// `movz`/`movk` with a relocation operator -- `movz x9, #:abs_g1:sym` --
+    /// is how hand-written assembly builds an address in a register 16 bits at
+    /// a time. Every one of them was "unsupported aarch64 relocation type 267".
+    ///
+    /// Each expected word is what GNU ld 2.46 writes for the same instruction,
+    /// symbol value and address (`ld -Ttext=0x7000400000 --defsym ...`).
+    #[test]
+    fn aarch64_movw_relocations_are_encoded() {
+        let a = Architecture::Arm64;
+        let le = Endian::Little;
+        // movz x9 / movk x9 / movn x9, with the shift of each group.
+        let movz = |group: u32| 0xd280_0009 | group << 21;
+        let movk = |group: u32| 0xf280_0009 | group << 21;
+        const TEXT: u64 = 0x70_0040_0000;
+        const BIG: u64 = 0xfedc_ba98_7654_3210;
+        const FAR: u64 = TEXT + 0x1234_5678_9abc;
+        const BACK: u64 = TEXT - 0x6f_edcb_a987;
+        let neg = |v: u64| v.wrapping_neg();
+        let cases = [
+            // The address itself, checked on the group that leads a sequence
+            // and unchecked on the `movk`s that follow it.
+            (R_AARCH64_MOVW_UABS_G0, movz(0), 0x1234, 0, 0xd282_4689),
+            (R_AARCH64_MOVW_UABS_G0_NC, movk(0), BIG, 0x4, 0xf286_4209),
+            (R_AARCH64_MOVW_UABS_G1, movz(1), 0x89ab_cdef, 0x8, 0xd2b1_3569),
+            (R_AARCH64_MOVW_UABS_G1_NC, movk(1), BIG, 0xc, 0xf2ae_ca89),
+            (R_AARCH64_MOVW_UABS_G2, movz(2), 0x1234_5678_9abc, 0x10, 0xd2c2_4689),
+            (R_AARCH64_MOVW_UABS_G2_NC, movk(2), BIG, 0x14, 0xf2d7_5309),
+            (R_AARCH64_MOVW_UABS_G3, movz(3), BIG, 0x18, 0xd2ff_db89),
+            (R_AARCH64_MOVW_UABS_G3, movk(3), BIG, 0x1c, 0xf2ff_db89),
+            // Signed: a negative value turns the `movz` into a `movn` of the
+            // complemented group, and a positive one a `movn` into a `movz`.
+            (R_AARCH64_MOVW_SABS_G0, movz(0), neg(0x1234), 0x20, 0x9282_4669),
+            (R_AARCH64_MOVW_SABS_G0, movz(0), 0x1234, 0x24, 0xd282_4689),
+            (R_AARCH64_MOVW_SABS_G0, 0x9280_0009, 0x1234, 0x28, 0xd282_4689),
+            // `movz w9`: the register width is not the relocation's to change.
+            (R_AARCH64_MOVW_SABS_G0, 0x5280_0009, neg(0x1234), 0x2c, 0x1282_4669),
+            (R_AARCH64_MOVW_SABS_G1, movz(1), neg(0x1234_5678), 0x30, 0x92a2_4689),
+            (R_AARCH64_MOVW_SABS_G1, movz(1), 0x89ab_cdef, 0x34, 0xd2b1_3569),
+            (R_AARCH64_MOVW_SABS_G2, movz(2), neg(0x1234_5678_9abc), 0x38, 0x92c2_4689),
+            (R_AARCH64_MOVW_SABS_G2, movz(2), 0x1234_5678_9abc, 0x3c, 0xd2c2_4689),
+            // The displacement from the instruction, signed the same way.
+            (R_AARCH64_MOVW_PREL_G0, movz(0), TEXT + 0x4321, 0x40, 0xd288_5c29),
+            (R_AARCH64_MOVW_PREL_G0, movz(0), TEXT - 0x4321, 0x44, 0x9288_6c89),
+            (R_AARCH64_MOVW_PREL_G0_NC, movk(0), FAR, 0x48, 0xf293_4e89),
+            (R_AARCH64_MOVW_PREL_G0_NC, movz(0), FAR, 0x4c, 0xd293_4e09),
+            (R_AARCH64_MOVW_PREL_G1, movz(1), TEXT + 0x765_4321, 0x50, 0xd2a0_eca9),
+            (R_AARCH64_MOVW_PREL_G1, movz(1), TEXT - 0x765_4321, 0x54, 0x92a0_eca9),
+            (R_AARCH64_MOVW_PREL_G1_NC, movk(1), FAR, 0x58, 0xf2aa_cf09),
+            (R_AARCH64_MOVW_PREL_G2, movz(2), FAR, 0x5c, 0xd2c2_4689),
+            (R_AARCH64_MOVW_PREL_G2, movz(2), BACK, 0x60, 0x92c0_0de9),
+            (R_AARCH64_MOVW_PREL_G2_NC, movk(2), FAR, 0x64, 0xf2c2_4689),
+            (R_AARCH64_MOVW_PREL_G3, movz(3), FAR, 0x68, 0xd2e0_0009),
+            (R_AARCH64_MOVW_PREL_G3, movz(3), BACK, 0x6c, 0x92e0_0009),
+        ];
+        for (r_type, base, s, at, want) in cases {
+            let got = insn(a, le, r_type, base, s, 0, TEXT + at, None, false, None);
+            assert_eq!(got, want, "relocation type {} at {at:#x}: got {got:#010x}", r_type.0);
+        }
+        // The addend is part of the value, carrying into the group above.
+        assert_eq!(
+            insn(a, le, R_AARCH64_MOVW_UABS_G1, movz(1), 0x89ab_cdef, 0x1_0000, TEXT, None, false, None),
+            0xd2b1_3589
+        );
+    }
+
+    /// The group that leads a sequence is the checked one: a value with bits
+    /// above it would be loaded without them, so it is refused at the first
+    /// value past the range rather than truncated. The `_NC` forms a `movk`
+    /// carries, and group 3, which has nothing above it, take anything.
+    #[test]
+    fn aarch64_movw_value_wider_than_its_sequence_is_refused() {
+        let a = Architecture::Arm64;
+        let le = Endian::Little;
+        let apply_to = |r_type, s: u64| {
+            let mut buf = 0xd280_0009u32.to_le_bytes();
+            apply(a, le, r_type, &mut buf, 0, s, 0, 0, None, false, None).map_err(|e| {
+                assert_eq!(buf, 0xd280_0009u32.to_le_bytes(), "field was written anyway");
+                e.to_string()
+            })
+        };
+
+        // (type, bits it must fit, whether negative values are in range)
+        let checked = [
+            (R_AARCH64_MOVW_UABS_G0, 16, false),
+            (R_AARCH64_MOVW_UABS_G1, 32, false),
+            (R_AARCH64_MOVW_UABS_G2, 48, false),
+            (R_AARCH64_MOVW_SABS_G0, 16, true),
+            (R_AARCH64_MOVW_SABS_G1, 32, true),
+            (R_AARCH64_MOVW_SABS_G2, 48, true),
+            (R_AARCH64_MOVW_PREL_G0, 16, true),
+            (R_AARCH64_MOVW_PREL_G1, 32, true),
+            (R_AARCH64_MOVW_PREL_G2, 48, true),
+        ];
+        for (r_type, bits, signed) in checked {
+            let t = r_type.0;
+            let beyond = 1u64 << bits;
+            apply_to(r_type, beyond - 1).unwrap_or_else(|e| panic!("type {t}: {e}"));
+            let e = apply_to(r_type, beyond).expect_err("one past the range");
+            assert!(e.contains(&format!("{beyond:#x} does not fit in {bits} bits")), "type {t}: {e:?}");
+            let group = bits / 16 - 1;
+            let op = if r_type.0 >= R_AARCH64_MOVW_PREL_G0.0 { "prel" } else { "abs" };
+            assert!(e.contains(&format!("#:{op}_g{}:sym", group + 1)), "type {t}: {e:?}");
+            assert!(e.contains(&format!("#:{op}_g{group}_nc:sym")), "type {t}: {e:?}");
+            // An absolute address is not out of reach of anything, so
+            // `--inject-base` is not the remedy.
+            assert!(!e.contains("--inject-base"), "type {t}: {e:?}");
+
+            // Below zero the signed forms reach as far again, one step
+            // further; the unsigned ones not at all.
+            let lowest = beyond.wrapping_neg();
+            assert_eq!(apply_to(r_type, lowest).is_ok(), signed, "type {t} at -{beyond:#x}");
+            let e = apply_to(r_type, lowest - 1).expect_err("one below the range");
+            if signed {
+                assert!(e.contains(&format!("-{:#x} does not fit", beyond + 1)), "type {t}: {e:?}");
+            }
+        }
+
+        for r_type in [
+            R_AARCH64_MOVW_UABS_G0_NC,
+            R_AARCH64_MOVW_UABS_G1_NC,
+            R_AARCH64_MOVW_UABS_G2_NC,
+            R_AARCH64_MOVW_UABS_G3,
+            R_AARCH64_MOVW_PREL_G0_NC,
+            R_AARCH64_MOVW_PREL_G1_NC,
+            R_AARCH64_MOVW_PREL_G2_NC,
+            R_AARCH64_MOVW_PREL_G3,
+        ] {
+            for s in [u64::MAX, 1 << 63, 0x1_0000_0000_0000] {
+                apply_to(r_type, s).unwrap_or_else(|e| panic!("type {}: {e}", r_type.0));
+            }
+        }
+    }
+
     #[test]
     fn arm_encodings() {
         let a = Architecture::Arm;
@@ -1418,8 +1692,18 @@ mod tests {
             ),
             (
                 Arm64,
-                &[R_AARCH64_ABS64, R_AARCH64_ABS32][..],
                 &[
+                    R_AARCH64_ABS64,
+                    R_AARCH64_ABS32,
+                    R_AARCH64_MOVW_UABS_G0,
+                    R_AARCH64_MOVW_UABS_G1_NC,
+                    R_AARCH64_MOVW_UABS_G3,
+                    R_AARCH64_MOVW_SABS_G2,
+                ][..],
+                &[
+                    R_AARCH64_MOVW_PREL_G0,
+                    R_AARCH64_MOVW_PREL_G2_NC,
+                    R_AARCH64_MOVW_PREL_G3,
                     R_AARCH64_PREL64,
                     R_AARCH64_PREL32,
                     R_AARCH64_CALL26,

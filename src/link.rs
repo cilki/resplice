@@ -1037,6 +1037,24 @@ fn absolute_in_pie(what: &str, remedy: &str) -> anyhow::Error {
     )
 }
 
+/// The remedy [`absolute_in_pie`] gives for an address held by code rather
+/// than by a `static`.
+///
+/// rustc's own code forms every address PC-relatively, so one of these is
+/// either written by hand -- a literal-pool load (`ldr x9, =sym`) or a
+/// `movz`/`movk` sequence in a `naked_asm!` -- or the work of a relocation or
+/// code model that tells rustc absolute addresses are fine. The advice for a
+/// `static` (look for the reference or `&str` it stores) fits neither: there
+/// is no such `static` to find.
+const CODE_ADDRESS_REMEDY: &str = "form the address PC-relatively: this one is held \
+     by code, not by a `static`. Hand-written assembly puts one there with a \
+     literal-pool load (`ldr xN, =sym`), a `.quad sym`, or a `movz`/`movk` sequence \
+     over `:abs_g*:` on aarch64, and with `mov reg, offset sym` or `movabs` on \
+     x86-64 -- write `adrp xN, sym` and `add xN, xN, :lo12:sym`, or \
+     `lea reg, [rip + sym]`, instead. Compiled Rust only does when the crate is \
+     built with `-C relocation-model=static` or `-C code-model=large`, so build \
+     without them";
+
 /// Refusal for a splice over a word the dynamic loader writes at startup (see
 /// [`Binary::loader_slots`]), which would undo that part of the patch before
 /// the program runs.
@@ -2464,7 +2482,9 @@ fn link_objects<'d>(
                         if is_64 { 8 } else { 4 },
                         endian,
                     );
-                    let remedy = if is_switch_table(name) {
+                    let remedy = if sec.code {
+                        CODE_ADDRESS_REMEDY.to_string()
+                    } else if is_switch_table(name) {
                         SWITCH_TABLE_REMEDY.to_string()
                     } else if let Some(at) = location {
                         panic_location_remedy(&at)
@@ -3500,6 +3520,27 @@ mod tests {
     }
 
     fn build_rlib_aarch64_at(splice_begin: u64, splice_end: u64) -> Vec<u8> {
+        build_rlib_aarch64_code(
+            splice_begin,
+            splice_end,
+            &A64_SPLICE,
+            &[
+                (0, false, object::elf::R_AARCH64_CALL26),
+                (4, true, object::elf::R_AARCH64_ADR_PREL_PG_HI21),
+                (8, true, object::elf::R_AARCH64_ADD_ABS_LO12_NC),
+            ],
+        )
+    }
+
+    /// An aarch64 rlib whose splice is `code`, with each of `relocs` on it as
+    /// `(offset, against, type)`: against `TABLE` (a 16-byte `.rodata` symbol)
+    /// when `against` is set, and against the helper's section otherwise.
+    fn build_rlib_aarch64_code(
+        splice_begin: u64,
+        splice_end: u64,
+        code: &[u8],
+        relocs: &[(u64, bool, RelocationType)],
+    ) -> Vec<u8> {
         use object::write::{Object, Relocation, Symbol, SymbolSection as WSection};
         use object::{
             Architecture, BinaryFormat, Endianness, RelocationFlags, SectionKind, SymbolFlags,
@@ -3528,17 +3569,13 @@ mod tests {
 
         let name = format!(".rspl.{splice_begin:x}.{splice_end:x}").into_bytes();
         let rspl = obj.add_section(vec![], name, SectionKind::Text);
-        obj.append_section_data(rspl, &A64_SPLICE, 16);
-        for (offset, symbol, r_type) in [
-            (0, helper_sym, object::elf::R_AARCH64_CALL26),
-            (4, table_sym, object::elf::R_AARCH64_ADR_PREL_PG_HI21),
-            (8, table_sym, object::elf::R_AARCH64_ADD_ABS_LO12_NC),
-        ] {
+        obj.append_section_data(rspl, code, 16);
+        for &(offset, against_table, r_type) in relocs {
             obj.add_relocation(
                 rspl,
                 Relocation {
                     offset,
-                    symbol,
+                    symbol: if against_table { table_sym } else { helper_sym },
                     addend: 0,
                     flags: RelocationFlags::Elf { r_type },
                 },
@@ -3546,6 +3583,61 @@ mod tests {
             .unwrap();
         }
         ar_wrap("splice.o", &obj.write().unwrap())
+    }
+
+    /// Hand-written aarch64 assembly can spell an address out in a register 16
+    /// bits at a time instead of forming it with `adrp`:
+    ///
+    /// ```text
+    /// movz x0, #:abs_g2:TABLE
+    /// movk x0, #:abs_g1_nc:TABLE
+    /// movk x0, #:abs_g0_nc:TABLE
+    /// ret
+    /// ```
+    ///
+    /// Each of those was an "unsupported aarch64 relocation type". Linked at
+    /// fixed addresses the three immediates have to add up to where `TABLE`
+    /// was injected. Into a position-independent target they have to be
+    /// refused instead -- the sequence is an absolute address in everything
+    /// but name, and resolving it there would hand the splice a link-time
+    /// offset to dereference -- and with advice about the instruction, since
+    /// there is no `static` holding a reference for the user to go looking for.
+    #[test]
+    fn test_link_rlib_aarch64_builds_an_address_with_movz_movk() {
+        const CODE: [u32; 4] = [0xd2c0_0000, 0xf2a0_0000, 0xf280_0000, 0xd65f_03c0];
+        let code: Vec<u8> = CODE.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let rlib = build_rlib_aarch64_code(
+            SPLICE_VA,
+            SPLICE_VA + 0x20,
+            &code,
+            &[
+                (0, true, object::elf::R_AARCH64_MOVW_UABS_G2),
+                (4, true, object::elf::R_AARCH64_MOVW_UABS_G1_NC),
+                (8, true, object::elf::R_AARCH64_MOVW_UABS_G0_NC),
+            ],
+        );
+
+        let (bin, applied) = run_link_on(&crafted_target_aarch64(), "rlib_a64_movw", &rlib);
+        assert_eq!(applied.len(), 1);
+        let d = bin.data();
+        let mut table_va = 0u64;
+        for (i, group) in [2u32, 1, 0].into_iter().enumerate() {
+            let insn = u32::from_le_bytes(d[0x1000 + 4 * i..][..4].try_into().unwrap());
+            // Only the immediate changes: opcode, shift and register stay.
+            assert_eq!(insn & !(0xffff << 5), CODE[i], "instruction {i}: {insn:#010x}");
+            table_va |= u64::from((insn >> 5) & 0xffff) << (16 * group);
+        }
+        assert!(table_va >= INJECT_BASE, "sequence builds {table_va:#x}, not injected data");
+        let toff = bin.va_to_offset(table_va).unwrap();
+        assert_eq!(&d[toff..toff + table_data().len()], &table_data());
+
+        let mut pie = crafted_target_aarch64();
+        pie[0x10..0x12].copy_from_slice(&goblin::elf::header::ET_DYN.to_le_bytes());
+        let msg = link_err_on(&pie, "rlib_a64_movw_pie", &rlib);
+        assert!(msg.contains("position-independent"), "message was {msg:?}");
+        assert!(msg.contains("relocation type 267 writes the absolute address"), "message was {msg:?}");
+        assert!(msg.contains("`adrp xN, sym`"), "message was {msg:?}");
+        assert!(!msg.contains("`&str`"), "message was {msg:?}");
     }
 
     #[test]

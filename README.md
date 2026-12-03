@@ -525,6 +525,13 @@ So either keep those out of the data a splice can reach (index a byte array
 rather than a slice of references), or splice a target linked at fixed
 addresses (`cc -no-pie`).
 
+Hand-written assembly can ask for an absolute address as well. On aarch64 a
+literal-pool load (`ldr x9, ={sym}`) and a `movz`/`movk` sequence over
+`#:abs_g2:{sym}`, `#:abs_g1_nc:{sym}`, `#:abs_g0_nc:{sym}` in a `naked_asm!`
+both resolve against a target linked at fixed addresses, and are refused the
+same way against a position-independent one. There, write `adrp x9, {sym}` and
+`add x9, x9, :lo12:{sym}` instead.
+
 The one place a splice *can* store an address is where the target already
 stores one. A position-independent target keeps a pointer as a word plus a
 dynamic relocation (an `R_*_RELATIVE` in `readelf -r`, or an entry of the
