@@ -1247,6 +1247,14 @@ const VTABLE_REMEDY: &str = "keep `dyn Trait` calls out of the splice: the secti
 
 /// The remedy [`absolute_in_pie`] gives for a reference out of the panic
 /// location [`panic_location`] recognises, at `at`.
+///
+/// An unoptimized build records one for far more than a panic the source
+/// wrote: it passes the caller's `Location` to every `#[track_caller]`
+/// method it calls rather than inlines -- `get_unchecked` and
+/// `unwrap_unchecked` among them -- whether or not anything can panic. A
+/// debug build of a splice that already indexed with `get_unchecked` was
+/// told to index with `get_unchecked`, and with `debug-assertions = false`
+/// it still failed; only an optimized build drops the argument.
 fn panic_location_remedy(at: &str) -> String {
     format!(
         "keep the panic at {at} out of the splice: the section is not a `static` the \
@@ -1254,7 +1262,9 @@ fn panic_location_remedy(at: &str) -> String {
          records for a bounds check, an overflow check, an `unwrap`/`expect` or a \
          `panic!` there, and it holds a pointer to the file name. Index with \
          `get_unchecked`, do arithmetic with the `wrapping_*` methods, and match on \
-         an `Option` instead of unwrapping it"
+         an `Option` instead of unwrapping it, and build with `--release`: an \
+         unoptimized build records one for every call to a `#[track_caller]` method, \
+         `get_unchecked` and `unwrap_unchecked` included, however the source is written"
     )
 }
 
@@ -1537,6 +1547,19 @@ fn std_symbol_hint(name: &str) -> Option<&'static str> {
         return Some(
             "It is the panic of an `unwrap` or `expect`. Use a `match` or `if let` instead, \
              or `unwrap_unchecked` where the value is known to be there",
+        );
+    }
+    // A debug build checks the safety precondition of `get_unchecked`,
+    // `unwrap_unchecked`, `from_raw_parts` and the like, and aborts through
+    // these when it fails. The generic advice below told a splice that
+    // already used `get_unchecked` to use `get_unchecked`.
+    if any(&["panic_nounwind", "panic_nounwind_fmt", "panic_nounwind_nobacktrace"]) {
+        return Some(
+            "It is the abort of the precondition check a build with debug assertions \
+             gives the standard library's `unsafe` methods (`get_unchecked`, \
+             `unwrap_unchecked`, `slice::from_raw_parts`, `copy_nonoverlapping`, ...), \
+             however the call is written. Build with `--release`, or set \
+             `debug-assertions = false` in the profile",
         );
     }
     if has("panicking") {
@@ -3244,8 +3267,20 @@ mod tests {
         ] {
             assert!(hint(name).contains("`unwrap` or `expect`"), "{name}");
         }
-        for name in [format!("{v0}5panic"), format!("{v0}18panic_nounwind_fmt")] {
+        for name in [format!("{v0}5panic"), format!("{v0}9panic_fmt")] {
             assert!(hint(&name).contains("`assert!`"), "{name}");
+        }
+        // A debug build's precondition check of `get_unchecked` aborts
+        // through these: telling the user to index with `get_unchecked`
+        // sends them back to the code they wrote.
+        for name in [
+            format!("{v0}14panic_nounwind"),
+            format!("{v0}18panic_nounwind_fmt"),
+            "_ZN4core9panicking26panic_nounwind_nobacktrace17h0123456789abcdefE".into(),
+        ] {
+            assert!(hint(&name).contains("precondition check"), "{name}");
+            assert!(hint(&name).contains("--release"), "{name}");
+            assert!(!hint(&name).contains("Write the splice without"), "{name}");
         }
         for name in [
             "_RNvNtCsezJPv0cR1HF_4core3str16slice_error_fail",
@@ -4020,6 +4055,13 @@ mod tests {
                 tag == "rlib_pie_location",
                 "message was {msg:?}"
             );
+            // A debug build records one for its call to `get_unchecked`,
+            // which is `#[track_caller]`, so the source-level advice alone
+            // sends the user back to what they wrote: only `--release`
+            // drops it.
+            if tag == "rlib_pie_location" {
+                assert!(msg.contains("build with `--release`"), "message was {msg:?}");
+            }
             // Only a vtable is blamed on `dyn Trait`.
             assert_eq!(
                 msg.contains("dyn Trait"),
