@@ -1510,7 +1510,8 @@ fn std_symbol_hint(name: &str) -> Option<&'static str> {
              cannot prove nonzero (and, for a signed one, not -1 under a `MIN` dividend), \
              in a release build too. Test the divisor before dividing (`if b != 0`, plus \
              `b != -1` for a signed one) so the check folds away, or divide an unsigned \
-             value by a `NonZero` one",
+             value by a `NonZero` one. Only an optimized build folds it: a debug build keeps \
+             the check behind any test, so build with `--release` as well",
         );
     }
     if any(&[
@@ -1528,7 +1529,8 @@ fn std_symbol_hint(name: &str) -> Option<&'static str> {
              on a `str`, which also checks the bounds are on `char` boundaries), which \
              stays in a release build unless the index is provably in range. Index with \
              `get_unchecked`, or mask the index into range (`t[i & 3]` on a 4-element \
-             array)",
+             array). Only an optimized build proves a masked index in range: a debug build \
+             keeps the check however the index is written, so build with `--release` as well",
         );
     }
     if any(&["unwrap_failed", "expect_failed"]) {
@@ -3202,6 +3204,9 @@ mod tests {
             format!("{pc}23panic_const_rem_by_zero"),
         ] {
             assert!(hint(&name).contains("divisor"), "{name}");
+            // A debug build keeps the check behind the very test the hint
+            // asks for, so without `--release` the advice is already taken.
+            assert!(hint(&name).contains("--release"), "{name}");
         }
         for name in [
             format!("{v0}18panic_bounds_check"),
@@ -3209,6 +3214,9 @@ mod tests {
             "_ZN4core5slice5index24slice_end_index_len_fail17h0123456789abcdefE".into(),
         ] {
             assert!(hint(&name).contains("get_unchecked"), "{name}");
+            // `examples/adder` masks its index, and a debug build of it still
+            // fails here: the mask only removes the check once optimized.
+            assert!(hint(&name).contains("--release"), "{name}");
         }
         for name in [
             "_RNvNtCsezJPv0cR1HF_4core6option13unwrap_failed",
