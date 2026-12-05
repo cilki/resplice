@@ -1568,6 +1568,25 @@ fn std_symbol_hint(name: &str) -> Option<&'static str> {
              a `RefCell`, `wrapping_*` arithmetic)",
         );
     }
+    // `core::fmt`: `fmt::write`, the `Display`/`Debug`/`LowerHex`/... impls of
+    // the primitives, `Formatter` and its builders. A `write!` or
+    // `format_args!` with a placeholder calls them from a release build too,
+    // since they are neither generic nor `#[inline]`, so the fallback's
+    // `--release` left someone formatting an integer with the same error and
+    // no word of what in their code put it there. A debug build references
+    // them even for a `write!` of a plain literal, which an optimized one
+    // reduces to a `write_str`, so `--release` still comes first.
+    if name.contains("4core3fmt") {
+        return Some(
+            "It is part of `core::fmt`, the formatting machinery that `write!`, \
+             `format_args!` and every `{}`/`{:?}` placeholder compile into, which exists only \
+             precompiled. A debug build calls it even for a `write!` of a plain string \
+             literal, so build with `--release` first. A placeholder that formats a value \
+             at run time keeps it in a release build too: format the value by hand (write \
+             an integer's digits into the buffer yourself), or call a formatting function \
+             the target imports (`snprintf`, `sprintf`, ...)",
+        );
+    }
     Some(
         "It is an item of the precompiled standard library. A debug build calls the \
          standard library's own copies of generic code (`Option::expect`, slice \
@@ -3251,6 +3270,22 @@ mod tests {
             "_ZN60_$LT$core..panic..location..Location$u20$as$u20$core..fmt..Display$GT$3fmt17h0123456789abcdefE",
         ] {
             assert!(!hint(name).contains("stays in a release build"), "{name}");
+        }
+        // What a release build of `write!(w, "<{}>", n)`, `{:x}`, `{:?}` on a
+        // slice and `{}` of an `f64` leaves undefined, and what a debug build
+        // of a `write!` of a plain literal does: formatting machinery that no
+        // profile compiles into the crate.
+        for name in [
+            "_RNvNtCsezJPv0cR1HF_4core3fmt5write",
+            "_RNvXs9_NtNtNtCsezJPv0cR1HF_4core3fmt3num3implNtB9_7Display3fmt",
+            "_RNvXse_NtNtCsezJPv0cR1HF_4core3fmt3numhNtB7_8LowerHex3fmt",
+            "_RNvXs7_NtNtCsezJPv0cR1HF_4core3fmt5floatdNtB7_7Display3fmt",
+            "_RNvMsa_NtCsezJPv0cR1HF_4core3fmtNtB5_9Formatter10debug_list",
+            "_ZN4core3fmt5Write9write_fmt17h6426feaff5e513e0E",
+            "_ZN4core3fmt9Formatter3pad17h0123456789abcdefE",
+        ] {
+            assert!(hint(name).contains("`core::fmt`"), "{name}");
+            assert!(hint(name).contains("by hand"), "{name}");
         }
         for name in [
             "_ZN4core6option15Option$LT$T$GT$6expect17h407b4582d6c877cbE",
