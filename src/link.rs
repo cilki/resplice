@@ -1580,6 +1580,21 @@ fn std_symbol_hint(name: &str) -> Option<&'static str> {
              `debug-assertions = false` in the profile",
         );
     }
+    // A build with debug assertions also checks every dereference of a raw
+    // pointer for null and misalignment, and panics through these. The
+    // generic advice below named `get_unchecked`, `wrapping_*` and
+    // `unwrap_unchecked`, none of which a `*p` can be rewritten into.
+    if any(&[
+        "panic_null_pointer_dereference",
+        "panic_misaligned_pointer_dereference",
+    ]) {
+        return Some(
+            "It is the panic of the null and alignment check a build with debug assertions \
+             puts on every dereference of a raw pointer (`*p`, `(*p).field`, `*p = v`), \
+             however the pointer is obtained. Build with `--release`, or set \
+             `debug-assertions = false` in the profile",
+        );
+    }
     if has("panicking") {
         return Some(
             "It is one of `core::panicking`'s entry points, which a `panic!`, `assert!`, \
@@ -3300,6 +3315,17 @@ mod tests {
         ] {
             assert!(hint(&name).contains("precondition check"), "{name}");
             assert!(hint(&name).contains("--release"), "{name}");
+            assert!(!hint(&name).contains("Write the splice without"), "{name}");
+        }
+        // A debug build checks every raw pointer dereference: no rewrite of
+        // the source removes the check, only the profile does.
+        for name in [
+            format!("{v0}30panic_null_pointer_dereference"),
+            format!("{v0}36panic_misaligned_pointer_dereference"),
+            "_ZN4core9panicking30panic_null_pointer_dereference17h0123456789abcdefE".into(),
+        ] {
+            assert!(hint(&name).contains("raw pointer"), "{name}");
+            assert!(hint(&name).contains("debug-assertions = false"), "{name}");
             assert!(!hint(&name).contains("Write the splice without"), "{name}");
         }
         for name in [
