@@ -20,7 +20,8 @@ use anyhow::{anyhow, bail, Result};
 use object::elf::{
     R_AARCH64_ABS32, R_AARCH64_ABS64, R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_GOT_PAGE,
     R_AARCH64_ADR_PREL_LO21, R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_CALL26, R_AARCH64_CONDBR19,
-    R_AARCH64_JUMP26, R_AARCH64_LD64_GOT_LO12_NC, R_AARCH64_LDST128_ABS_LO12_NC,
+    R_AARCH64_GOT_LD_PREL19, R_AARCH64_JUMP26, R_AARCH64_LD64_GOT_LO12_NC,
+    R_AARCH64_LDST128_ABS_LO12_NC,
     R_AARCH64_LDST16_ABS_LO12_NC, R_AARCH64_LDST32_ABS_LO12_NC, R_AARCH64_LDST64_ABS_LO12_NC,
     R_AARCH64_LDST8_ABS_LO12_NC, R_AARCH64_LD_PREL_LO19, R_AARCH64_MOVW_PREL_G0,
     R_AARCH64_MOVW_PREL_G0_NC, R_AARCH64_MOVW_PREL_G1, R_AARCH64_MOVW_PREL_G1_NC,
@@ -96,7 +97,10 @@ pub fn needs_got(arch: Architecture, r_type: RelocationType) -> bool {
             r_type,
             R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX
         ),
-        Architecture::Arm64 => matches!(r_type, R_AARCH64_ADR_GOT_PAGE | R_AARCH64_LD64_GOT_LO12_NC),
+        Architecture::Arm64 => matches!(
+            r_type,
+            R_AARCH64_ADR_GOT_PAGE | R_AARCH64_LD64_GOT_LO12_NC | R_AARCH64_GOT_LD_PREL19
+        ),
         Architecture::Arm => r_type == R_ARM_GOT_PREL,
         // MIPS GOT relocations are $gp-relative into the target's own GOT and
         // cannot be satisfied by an injected segment (see `apply_mips`).
@@ -124,7 +128,9 @@ pub fn needs_got(arch: Architecture, r_type: RelocationType) -> bool {
 ///   (`ADR_PREL_PG_HI21`); `ldr xT, [xN, :got_lo12:sym]` becomes
 ///   `add xT, xN, :lo12:sym` (`ADD_ABS_LO12_NC`). Every GOT reference to a
 ///   symbol is relaxed or the link refused, so an ADRP and its LDR never end up
-///   disagreeing about which page they address.
+///   disagreeing about which page they address. The tiny code model's single
+///   `ldr xT, :got:sym` (a literal load of the slot) becomes `adr xT, sym`
+///   (`ADR_PREL_LO21`), which has the same ±1MB reach.
 /// - x86-64: a RIP-relative `mov reg, [rip + sym@GOTPCREL]` becomes
 ///   `lea reg, [rip + sym]`, and `call [rip + sym@GOTPCREL]` becomes
 ///   `addr32 call sym`, both `PC32`; the displacement field stays where it was
@@ -158,6 +164,12 @@ pub fn relax_got(
                     let rn_rt = insn & 0x3ff;
                     endian.write_uint(buf, off, 4, (0x9100_0000 | rn_rt) as u64);
                     Some(R_AARCH64_ADD_ABS_LO12_NC)
+                }
+                // LDR Xt, literal -> ADR Xt, #0 (the relocation fills in the
+                // displacement).
+                R_AARCH64_GOT_LD_PREL19 if insn & 0xff00_0000 == 0x5800_0000 => {
+                    endian.write_uint(buf, off, 4, (0x1000_0000 | (insn & 0x1f)) as u64);
+                    Some(R_AARCH64_ADR_PREL_LO21)
                 }
                 _ => None,
             }
@@ -732,6 +744,21 @@ fn apply_aarch64(
             let imm = (((g as i64 + a) & 0xff8) as u32) >> 3;
             patch_insn(endian, buf, off, 0xfff << 10, imm << 10);
         }
+        // The tiny code model's GOT load, `ldr xN, :got:sym`: a literal load
+        // whose literal is the slot.
+        R_AARCH64_GOT_LD_PREL19 => {
+            let g = got_va.ok_or_else(|| anyhow!("missing GOT slot for GOT_LD_PREL19"))?;
+            let imm19 = branch_imm(g as i64 + a - p as i64, 19, "aarch64 GOT literal load")
+                .map_err(|e| {
+                    short_reach(
+                        e,
+                        "`adrp` and an `ldr` of `:got_lo12:`, which reach ±4GB and \
+                         are what the small code model (rustc's default, in place of \
+                         `-C code-model=tiny`) emits",
+                    )
+                })?;
+            patch_insn(endian, buf, off, 0x7ffff << 5, imm19 << 5);
+        }
         other => match movw(other) {
             Some(m) => apply_movw(endian, other, m, buf, off, s, a, p)?,
             None => return Err(unsupported("aarch64", other)),
@@ -1205,6 +1232,40 @@ mod tests {
         let mut x = 0xf940_0128u32.to_le_bytes();
         assert!(relax_got(a, le, R_AARCH64_LD64_GOT_LO12_NC, 8, &mut x, 0).is_none());
         assert_eq!(u32::from_le_bytes(x), 0xf940_0128);
+    }
+
+    /// `-C code-model=tiny` reaches every `extern` static, and the address of
+    /// every `extern` function, with one `ldr xN, :got:sym`. It was refused as
+    /// "unsupported aarch64 relocation type 309". Against a synthesized slot it
+    /// loads the slot; relaxed, it becomes `adr xN, sym`. Each expected word is
+    /// what GNU `as` assembles for the same instruction over the same distance.
+    #[test]
+    fn aarch64_tiny_got_load_is_encoded_and_relaxes_to_adr() {
+        let (a, le) = (Architecture::Arm64, Endian::Little);
+        assert!(needs_got(a, R_AARCH64_GOT_LD_PREL19));
+
+        // ldr x1, 0x420018 -- the slot, 0x38 bytes back.
+        let slot = Some(0x42_0018);
+        let got = insn(a, le, R_AARCH64_GOT_LD_PREL19, 0x5800_0001, 0, 0, 0x42_0050, slot, false, None);
+        assert_eq!(got, 0x58ff_fe41);
+        let (mut buf, slot) = ([0u8; 4], Some(0x50_0000));
+        let far = apply(a, le, R_AARCH64_GOT_LD_PREL19, &mut buf, 0, 0, 0, 0x40_0000, slot, false, None)
+            .expect_err("slot out of reach")
+            .to_string();
+        assert!(far.contains("out of reach") && far.contains(":got_lo12:"), "{far}");
+
+        // ldr x3, :got:sym -> adr x3, sym, aimed at the symbol itself.
+        let mut ldr = 0x5800_0003u32.to_le_bytes();
+        let t = relax_got(a, le, R_AARCH64_GOT_LD_PREL19, 0, &mut ldr, 0).unwrap();
+        assert_eq!(t, R_AARCH64_ADR_PREL_LO21);
+        assert_eq!(u32::from_le_bytes(ldr), 0x1000_0003);
+        apply(a, le, t, &mut ldr, 0, 0x40_00cf, 0, 0x40_00cc, None, false, None).unwrap();
+        assert_eq!(u32::from_le_bytes(ldr), 0x7000_0003);
+
+        // A 32-bit `ldr w3, :got:sym` is not a slot load to relax.
+        let mut w = 0x1800_0003u32.to_le_bytes();
+        assert!(relax_got(a, le, R_AARCH64_GOT_LD_PREL19, 0, &mut w, 0).is_none());
+        assert_eq!(u32::from_le_bytes(w), 0x1800_0003);
     }
 
     /// x86-64 relaxes the `GOTPCRELX` forms the ABI marks relaxable, and only
