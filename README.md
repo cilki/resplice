@@ -137,8 +137,12 @@ or byte comparison too large to inline (a big struct or array moved by value,
 `memcpy`, `memmove`, `memset`, `memcmp` or `bcmp`, and a loop that counts the
 bytes of a C string up to its NUL (`while *p.add(n) != 0 { n += 1 }`, or
 `CStr::from_ptr`) compiles into a call to `strlen`. Those bind to the target's
-own when it imports them; when it does not, define the one named in the error
-in the replacement crate, as a plain byte loop:
+own when it imports them. A `bcmp` also binds to the target's `memcmp`, and a
+`memcpy` to its `memmove`, when the target offers only that one: `memcmp` does
+everything `bcmp` is called for and `memmove` everything `memcpy` is, and a C
+program compares buffers with `memcmp` where rustc calls `bcmp`. When the
+target offers neither, define the one named in the error in the replacement
+crate, as a plain byte loop:
 
 ```rust
 #[unsafe(no_mangle)]
