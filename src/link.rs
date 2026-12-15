@@ -1327,6 +1327,26 @@ fn compiler_libcall(name: &str) -> Option<&'static str> {
     })
 }
 
+/// A C library routine that does everything `name` is called for, when `name`
+/// is one of the [`compiler_libcall`]s that has one.
+///
+/// A normal link never needs this, since libc defines both. Here only what the
+/// target imports is there to bind to, and what rustc calls is not what a C
+/// program does: `==` between byte slices becomes `bcmp`, which C code never
+/// writes, while the target compares its own buffers with `memcmp`. `bcmp`
+/// only promises zero for equal and nonzero otherwise, which `memcmp` does too
+/// (glibc's `bcmp` *is* `memcmp`). Likewise `memmove` is a `memcpy` that also
+/// allows the buffers to overlap. So a splice that compared two slices was
+/// refused against a target that imports `memcmp`, and asked for a hand-written
+/// byte loop in place of the routine sitting in the target's PLT.
+fn libcall_stand_in(name: &str) -> Option<&'static str> {
+    match name {
+        "bcmp" => Some("memcmp"),
+        "memcpy" => Some("memmove"),
+        _ => None,
+    }
+}
+
 /// The call LLVM rewrites into one to `name`, if `name` is a C library routine
 /// it substitutes for a formatted-output call.
 ///
@@ -2030,13 +2050,25 @@ fn link_objects<'d>(
     // included sections' relocations reference, and `extract_relocs` has
     // already rebound the ones another member of the rlib defines. Asking for
     // them in one go is what keeps the target's symbol tables to a single pass
-    // -- see [`Binary::target_symbols`].
-    let target_syms = target.target_symbols(
-        syms.iter()
-            .map(|(_, s)| s)
-            .filter(|s| s.undefined)
-            .map(|s| s.name),
-    )?;
+    // -- see [`Binary::target_symbols`]. The stand-in of each libcall that has
+    // one is asked about in the same pass.
+    let undefined = || syms.iter().map(|(_, s)| s).filter(|s| s.undefined).map(|s| s.name);
+    let stand_in = |name| -> Option<&'d str> { libcall_stand_in(name) };
+    let target_syms = target.target_symbols(undefined().chain(undefined().filter_map(stand_in)))?;
+
+    // A libcall the target offers nothing for is bound to its stand-in instead
+    // when the target offers that (see [`libcall_stand_in`]). Only then: a
+    // name the target does define, even unusably, keeps its own binding, and
+    // one with no stand-in in the target keeps the refusal that names it.
+    let offers = |name: &str| {
+        target_syms.got_slot(name).is_some() || !matches!(target_syms.resolve(name), Ok(None))
+    };
+    let stand_ins: HashMap<&str, &str> = undefined()
+        .filter(|&name| !offers(name))
+        .filter_map(|name| Some((name, libcall_stand_in(name)?)))
+        .filter(|&(_, alt)| offers(alt) && target_syms.resolve(alt).is_ok())
+        .collect();
+    let target_name = |name| stand_ins.get(name).copied().unwrap_or(name);
 
     // The target's own GOT slot for a symbol the rlib leaves undefined, when
     // it has one. A GOT reference to such a symbol goes through that slot,
@@ -2046,7 +2078,7 @@ fn link_objects<'d>(
     // need not be the library's own. See [`crate::TargetSymbols::got_slot`].
     let target_got = |sym: SymId| -> Option<u64> {
         let s = syms.get(sym)?;
-        if s.undefined { target_syms.got_slot(s.name) } else { None }
+        if s.undefined { target_syms.got_slot(target_name(s.name)) } else { None }
     };
 
     // Synthesize a pointer-sized GOT slot per symbol referenced by a GOT-style
@@ -2086,13 +2118,13 @@ fn link_objects<'d>(
                 if !s.undefined || stubs.contains_key(s.name) {
                     continue;
                 }
-                let Some(slot) = target_syms.got_slot(s.name) else {
+                let Some(slot) = target_syms.got_slot(target_name(s.name)) else {
                     continue;
                 };
                 // A name the target also offers an address for is called
                 // there, and one it defines as something that cannot be
                 // called is left for `resolve` to refuse.
-                if !matches!(target_syms.resolve(s.name), Ok(None)) {
+                if !matches!(target_syms.resolve(target_name(s.name)), Ok(None)) {
                     continue;
                 }
                 pad_to(blob, arch.insn_align())?;
@@ -2156,7 +2188,7 @@ fn link_objects<'d>(
             }
             Ok(base_va + s.value)
         } else if s.undefined {
-            let bound = target_syms.resolve(s.name)?;
+            let bound = target_syms.resolve(target_name(s.name))?;
             bound.or_else(|| stubs.get(s.name).copied()).ok_or_else(|| {
                 if let Some(slot) = target_syms.got_slot(s.name) {
                     return anyhow!(
@@ -4878,6 +4910,52 @@ mod tests {
             !elf.program_headers.iter().any(|ph| ph.p_vaddr == INJECT_BASE),
             "nothing should have been injected"
         );
+    }
+
+    /// rustc compiles `==` between byte slices into `bcmp` and a large copy
+    /// into `memcpy`, but a C target compares with `memcmp` and may copy only
+    /// with `memmove`, either of which does the job. A splice that compared
+    /// two slices was refused against a target importing `memcmp`; the call
+    /// has to land on what the target offers for the stand-in instead, its
+    /// definition or, for a GOT-only import, a stub through its slot.
+    #[test]
+    fn test_link_rlib_binds_a_libcall_to_the_stand_in_the_target_offers() {
+        let defined = TARGET_BASE + 0x1900;
+        for (called, offered) in [("bcmp", "memcmp"), ("memcpy", "memmove")] {
+            let rlib = build_rlib_call(false, called, object::elf::R_X86_64_PLT32);
+
+            let target = with_got_slot(crafted_target(), offered, Some(defined));
+            let (bin, applied) = run_link_on(&target, "rlib_stand_in_defined", &rlib);
+            assert_eq!(applied.len(), 1);
+            let disp = i32::from_le_bytes(bin.data()[0x1001..0x1005].try_into().unwrap());
+            assert_eq!((SPLICE_VA as i64 + 5 + disp as i64) as u64, defined, "{called}");
+
+            let target = with_got_slot(crafted_target(), offered, None);
+            let (bin, applied) = run_link_on(&target, "rlib_stand_in_got", &rlib);
+            assert_eq!(applied.len(), 1);
+            let d = bin.data();
+            let disp = i32::from_le_bytes(d[0x1001..0x1005].try_into().unwrap());
+            let stub_va = (SPLICE_VA as i64 + 5 + disp as i64) as u64;
+            assert!(stub_va >= INJECT_BASE, "{called}: the call does not go to a stub");
+            let stub = bin.va_to_offset(stub_va).unwrap();
+            assert_eq!(&d[stub..stub + 2], &[0xff, 0x25], "{called}: jmp [rip + disp32]");
+            let disp = i32::from_le_bytes(d[stub + 2..stub + 6].try_into().unwrap());
+            assert_eq!((stub_va as i64 + 6 + disp as i64) as u64, TARGET_GOT_SLOT, "{called}");
+        }
+    }
+
+    /// The substitution only runs one way: `memcmp`'s sign is part of its
+    /// result and `bcmp`'s is not, and `memmove` promises more than `memcpy`.
+    /// A target offering only the narrower routine leaves the call refused,
+    /// naming the routine the splice needs.
+    #[test]
+    fn test_link_rlib_does_not_bind_a_libcall_to_a_narrower_routine() {
+        for (called, offered) in [("memcmp", "bcmp"), ("memmove", "memcpy")] {
+            let rlib = build_rlib_call(false, called, object::elf::R_X86_64_PLT32);
+            let target = with_got_slot(crafted_target(), offered, Some(TARGET_BASE + 0x1900));
+            let err = link_err_on(&target, "rlib_no_stand_in", &rlib);
+            assert!(err.contains(&format!("unresolved external symbol \"{called}\"")), "{err}");
+        }
     }
 
     /// A stub is somewhere to branch to and nothing else, so only a call or a
