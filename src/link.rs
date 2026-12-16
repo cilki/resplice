@@ -686,6 +686,114 @@ fn check_one_item_per_splice(obj: &object::File, splices: &[bool]) -> Result<()>
     )
 }
 
+/// Refuse a `fn` splice of a 32-bit ARM member that was compiled as Thumb
+/// (T32) code. `splices` flags the member's splice sections by section index.
+///
+/// Everything resplice writes on 32-bit ARM is A32: the NOP it fills the rest
+/// of `[begin, end)` with, the trampoline it reaches an oversized splice by,
+/// and the relocations it resolves. A Thumb splice got past all three only
+/// when it was a leaf small enough to fit its range, and was then written
+/// over whatever the range held. Over an A32 function -- the only kind a
+/// range that passed the 4-byte alignment check reliably is -- the target
+/// calls it in A32 state and runs the Thumb bytes as A32 instructions: the
+/// splice was reported as applied and the function returned the wrong value.
+/// Anything larger or less self-contained was refused instead, as an
+/// "unsupported arm relocation type 10" that named no cause.
+///
+/// What marks the code is the same as in a linked image (see
+/// `Binary::thumb_code_at`): the item's own symbol, a function whose address
+/// has bit 0 set, or a `$t` mapping symbol in its section. A `static` has
+/// neither.
+fn check_no_thumb_splice(obj: &object::File, splices: &[bool]) -> Result<()> {
+    for sym in obj.symbols() {
+        let Some(si) = sym.section_index() else {
+            continue;
+        };
+        if !splices.get(si.0).copied().unwrap_or(false) {
+            continue;
+        }
+        let thumb = match sym.kind() {
+            object::SymbolKind::Text => sym.address() & 1 != 0,
+            _ => matches!(
+                sym.name_bytes(),
+                Ok([b'$', b't', rest @ ..]) if rest.first().is_none_or(|&b| b == b'.')
+            ),
+        };
+        if !thumb {
+            continue;
+        }
+        let range = obj
+            .section_by_index(si)
+            .ok()
+            .and_then(|s| s.name().ok().map(str::to_owned))
+            .and_then(|name| splice_range(&name).ok().flatten())
+            .map_or_else(String::new, |(begin, end)| format!(" {begin:#x}..{end:#x}"));
+        bail!(
+            "splice{range} was compiled as Thumb (T32) code, which resplice cannot \
+             splice: on 32-bit ARM it writes A32 code only -- its NOP fill and its \
+             trampoline are A32 instructions, and it resolves none of the Thumb \
+             relocations. A splice has to be in the instruction set of the function \
+             it replaces, because the target's calls enter it in that state. To \
+             replace an A32 function (4-byte instructions throughout its \
+             disassembly), build the replacement crate for an `arm*` triple rather \
+             than a `thumb*` one (`armv7-unknown-linux-gnueabihf`, not \
+             `thumbv7neon-unknown-linux-gnueabihf`), or put \
+             `#[instruction_set(arm::a32)]` on the `#[Splice]` where the triple \
+             allows it. A Thumb function cannot be replaced"
+        );
+    }
+    Ok(())
+}
+
+/// Whether a 32-bit ARM member was compiled for a CPU that has no
+/// `blx <label>`: ARMv4T (an ARM7TDMI, say) or older, going by the
+/// `Tag_CPU_arch` build attribute every ARM object carries. A member without
+/// the attribute is taken to have it, as every CPU since ARMv5T does.
+///
+/// Only consulted for a call that needs the instruction, so the attributes of
+/// nearly every member are never read.
+fn arm_lacks_blx(obj: &object::File) -> bool {
+    /// `Tag_CPU_arch`, and the last of its values without `blx`: 0 is
+    /// pre-v4, 1 is v4, 2 is v4T, 3 is v5T.
+    const TAG_CPU_ARCH: u64 = 6;
+    const V4T: u64 = 2;
+
+    let object::File::Elf32(file) = obj else {
+        return false;
+    };
+    let (endian, data) = (file.endian(), file.data());
+    let arch = file
+        .elf_section_table()
+        .iter()
+        .filter(|header| header.sh_type(endian) == object::elf::SHT_ARM_ATTRIBUTES)
+        .filter_map(|header| header.attributes(endian, data).ok()?.subsections().ok())
+        .flat_map(|subsections| subsections.flatten())
+        .filter(|subsection| subsection.vendor() == b"aeabi")
+        .flat_map(|subsection| subsection.subsubsections().flatten())
+        .filter(|scope| scope.tag() == object::elf::Tag_File)
+        .find_map(|file_scope| {
+            let mut attrs = file_scope.attributes();
+            while let Ok(Some(tag)) = attrs.read_tag() {
+                match tag {
+                    TAG_CPU_ARCH => return attrs.read_integer().ok(),
+                    // The value of every other tag is skipped by its type:
+                    // a string for the CPU names and conformance, a number
+                    // and a string for compatibility, and beyond those a
+                    // string for an odd tag and a number for an even one.
+                    4 | 5 | 65 | 67 => attrs.read_string().ok().map(drop)?,
+                    32 => {
+                        attrs.read_integer().ok()?;
+                        attrs.read_string().ok().map(drop)?
+                    }
+                    tag if tag > 32 && tag % 2 == 1 => attrs.read_string().ok().map(drop)?,
+                    _ => attrs.read_integer().ok().map(drop)?,
+                }
+            }
+            None
+        });
+    arch.is_some_and(|arch| arch <= V4T)
+}
+
 /// The refusal of an rlib whose members are `kind` objects rather than ELF:
 /// the replacement crate was compiled for a `platform` target, not for the
 /// one the binary being patched runs on.
@@ -1804,6 +1912,9 @@ fn link_objects<'d>(
         // shows that there were two. See [`check_one_item_per_splice`].
         if !mine.is_empty() {
             check_one_item_per_splice(obj, &mine)?;
+            if arch == Architecture::Arm {
+                check_no_thumb_splice(obj, &mine)?;
+            }
         }
     }
 
@@ -1990,11 +2101,21 @@ fn link_objects<'d>(
         // splices are exempt.
         let align = arch.insn_align();
         if sec.code && (begin % align != 0 || end % align != 0) {
+            // The one way to read such a range out of a correct disassembly:
+            // Thumb code, whose instructions are 2 bytes on a 2-byte boundary.
+            // A target with a symbol table has had it refused as Thumb before
+            // getting here, so this is what a stripped one is told.
+            let thumb = if arch == Architecture::Arm {
+                ". A function that starts or ends 2 bytes off one is Thumb (T32) code, \
+                 which resplice cannot splice: it writes A32 code only"
+            } else {
+                ""
+            };
             bail!(
                 "code splice {begin:#x}..{end:#x} does not start and end on an \
                  instruction boundary; every {arch:?} instruction is {align} bytes \
                  on a {align}-byte boundary, so `begin` and `end` must both be \
-                 multiples of {align}"
+                 multiples of {align}{thumb}"
             );
         }
         if sec.bytes.len() <= region {
@@ -2475,6 +2596,28 @@ fn link_objects<'d>(
             }
 
             let s = resolve(r.sym).with_context(context)?;
+            // A `bl` to a Thumb function is turned into a `blx` (see
+            // `arch::apply`), which ARMv4T does not have. A linker gets there
+            // through an interworking veneer instead, and resplice builds
+            // none: on that CPU the `blx` it would write is an undefined
+            // instruction.
+            if arch == Architecture::Arm
+                && s & 1 != 0
+                && arch::is_arm_branch(r_type)
+                && arm_lacks_blx(&objs[si.0])
+            {
+                return Err(anyhow!(
+                    "this branches to Thumb (T32) code -- the callee's address {s:#x} has \
+                     bit 0 set, which marks a Thumb function -- and from A32 code that \
+                     takes a `blx`, which the CPU the replacement crate was compiled for \
+                     does not have (its build attributes name ARMv4T or older). A linker \
+                     reaches the function through an interworking veneer, which resplice \
+                     does not build. Call it through a pointer instead \
+                     (`core::hint::black_box(f as unsafe extern \"C\" fn(_) -> _)(x)`), \
+                     which rustc compiles into a `bx` that switches"
+                ))
+                .with_context(context);
+            }
             // The slot synthesized for this symbol, when this reference is one
             // of those that go through it. A symbol can be reached through the
             // GOT in one place and directly in another (a function whose
@@ -3745,6 +3888,212 @@ mod tests {
         assert!(table_va >= INJECT_BASE, "table not injected");
         let toff = bin.va_to_offset(table_va).unwrap();
         assert_eq!(&bin.data()[toff..toff + table_data().len()], &table_data());
+    }
+
+    /// A 32-bit ARM executable shaped like [`crafted_target`]: one R+X
+    /// `PT_LOAD` mapping the whole file at `TARGET_BASE` and one `PT_NOTE` for
+    /// the injected segment to take over. No section headers, so nothing in it
+    /// says whether the code at `SPLICE_VA` is A32 or Thumb.
+    fn crafted_target_arm() -> Vec<u8> {
+        let mut d = vec![0u8; FILE_LEN];
+        d[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 1, 1, 1]); // ELFCLASS32, LSB
+        let w16 = |d: &mut [u8], at: usize, v: u16| d[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        let w32 = |d: &mut [u8], at: usize, v: u32| d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        w16(&mut d, 0x10, 2); // e_type = ET_EXEC
+        w16(&mut d, 0x12, 40); // e_machine = EM_ARM
+        w32(&mut d, 0x14, 1); // e_version
+        w32(&mut d, 0x18, SPLICE_VA as u32); // e_entry
+        w32(&mut d, 0x1c, 52); // e_phoff
+        w16(&mut d, 0x28, 52); // e_ehsize
+        w16(&mut d, 0x2a, 32); // e_phentsize
+        w16(&mut d, 0x2c, 2); // e_phnum
+        // (p_type, p_offset, p_vaddr, p_filesz, p_flags, p_align)
+        let phdrs = [
+            (1, 0, TARGET_BASE as u32, FILE_LEN as u32, 5, 0x1000), // PT_LOAD, R|X
+            (4, 0x100, TARGET_BASE as u32 + 0x100, 0x20, 4, 4),     // PT_NOTE, R
+        ];
+        for (i, (p_type, offset, vaddr, size, flags, align)) in phdrs.into_iter().enumerate() {
+            let ph = 52 + i * 32;
+            let fields = [p_type, offset, vaddr, vaddr, size, size, flags, align];
+            for (at, v) in fields.into_iter().enumerate() {
+                w32(&mut d, ph + at * 4, v);
+            }
+        }
+        d
+    }
+
+    /// `push {fp, lr}; bl helper; rsb r0, r0, r0, lsl #3; pop {fp, pc}`, as
+    /// rustc compiles `helper(x) * 7` for `armv7-unknown-linux-gnueabihf`. ARM
+    /// objects are REL, so the `bl` keeps its -8 addend in its own field.
+    const A32_SPLICE: [u32; 4] = [0xe92d_4800, 0xebff_fffe, 0xe060_0180, 0xe8bd_8800];
+    /// `movs r0, #42; bx lr` in Thumb.
+    const T32_HELPER: [u8; 4] = [0x2a, 0x20, 0x70, 0x47];
+
+    /// A 32-bit ARM rlib with [`A32_SPLICE`] over `[begin, begin + 0x20)` and
+    /// the `helper` it calls in a section of its own. `splice` and `helper`
+    /// each give the value of that function's symbol, bit 0 of which says
+    /// whether it is Thumb, and the mapping symbol its section opens with,
+    /// when it has one. `cpu_arch` is the `Tag_CPU_arch` build attribute the object names
+    /// the CPU it was compiled for with, behind a CPU name as rustc writes it;
+    /// `None` leaves the object without build attributes.
+    fn build_rlib_arm(
+        begin: u64,
+        splice: (u64, Option<&str>),
+        helper: (u64, Option<&str>),
+        cpu_arch: Option<u8>,
+    ) -> Vec<u8> {
+        use object::write::{Object, Relocation, Symbol, SymbolSection as WSection};
+        use object::{
+            Architecture, BinaryFormat, Endianness, RelocationFlags, SectionKind, SymbolFlags,
+            SymbolKind, SymbolScope,
+        };
+
+        let mut obj = Object::new(BinaryFormat::Elf, Architecture::Arm, Endianness::Little);
+        let function = |obj: &mut Object, section: &[u8], code: &[u8], name: &str, (value, mapping)| {
+            let sec = obj.add_section(vec![], section.to_vec(), SectionKind::Text);
+            obj.append_section_data(sec, code, 4);
+            let mut symbol = |name: &str, value, kind, scope| {
+                obj.add_symbol(Symbol {
+                    name: name.as_bytes().to_vec(),
+                    value,
+                    size: 0,
+                    kind,
+                    scope,
+                    weak: false,
+                    section: WSection::Section(sec),
+                    flags: SymbolFlags::None,
+                })
+            };
+            if let Some(mapping) = mapping {
+                symbol(mapping, 0, SymbolKind::Label, SymbolScope::Compilation);
+            }
+            (sec, symbol(name, value, SymbolKind::Text, SymbolScope::Linkage))
+        };
+
+        if let Some(cpu_arch) = cpu_arch {
+            // Tag_CPU_name (5), a string; Tag_CPU_arch (6), a number.
+            let attrs = [&[5][..], b"generic\0", &[6, cpu_arch]].concat();
+            // A file-scope (tag 1) sub-subsection of the "aeabi" subsection,
+            // each led by a length that counts itself.
+            let file_scope = [&[1][..], &(attrs.len() as u32 + 5).to_le_bytes(), &attrs].concat();
+            let length = (file_scope.len() as u32 + 10).to_le_bytes();
+            let aeabi = [&length[..], b"aeabi\0", &file_scope];
+            let sec = obj.add_section(vec![], b".ARM.attributes".to_vec(), SectionKind::Other);
+            obj.section_mut(sec).flags = object::SectionFlags::Elf {
+                sh_type: object::elf::SHT_ARM_ATTRIBUTES,
+                sh_flags: object::elf::SectionFlags(0),
+            };
+            obj.append_section_data(sec, &[b"A", &aeabi.concat()[..]].concat(), 1);
+        }
+
+        let (_, helper) = function(&mut obj, b".text.helper", &T32_HELPER, "helper", helper);
+        let code: Vec<u8> = A32_SPLICE.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let name = format!(".rspl.{begin:x}.{:x}", begin + 0x20);
+        let (rspl, _) = function(&mut obj, name.as_bytes(), &code, "compute", splice);
+        obj.add_relocation(
+            rspl,
+            Relocation {
+                offset: 4,
+                symbol: helper,
+                addend: 0,
+                flags: RelocationFlags::Elf { r_type: object::elf::R_ARM_CALL },
+            },
+        )
+        .unwrap();
+        ar_wrap("splice.o", &obj.write().unwrap())
+    }
+
+    /// An A32 splice that calls a Thumb function is linked the way `ld` links
+    /// it: the `bl` becomes a `blx`, which switches state on the way in. The
+    /// helper here is the rlib's own, injected two bytes off a word boundary
+    /// or on one; a Thumb function of the target's is reached the same way.
+    ///
+    /// The call used to be refused -- "arm branch displacement 0x131 is not
+    /// 4-byte aligned" -- because bit 0 of the callee's address, which only
+    /// says that it is Thumb, was taken for part of the address.
+    #[test]
+    fn test_link_rlib_arm_calls_a_thumb_function_with_blx() {
+        let rlib = build_rlib_arm(SPLICE_VA, (0, Some("$a")), (1, Some("$t")), None);
+        let (bin, applied) = run_link_on(&crafted_target_arm(), "rlib_arm_blx", &rlib);
+        assert_eq!(applied.len(), 1);
+        assert!(!applied[0].trampoline);
+
+        let word = |at: usize| u32::from_le_bytes(bin.data()[at..at + 4].try_into().unwrap());
+        assert_eq!(word(0x1000), A32_SPLICE[0]);
+        assert_eq!(word(0x1008), A32_SPLICE[2]);
+        // The rest of the range is A32 NOPs (`mov r0, r0`).
+        assert_eq!(word(0x1010), 0xe1a0_0000);
+
+        // `blx`: 1111 101H imm24, to `pc + 8 + imm24 * 4 + H * 2`.
+        let blx = word(0x1004);
+        assert_eq!(blx >> 25, 0x7d, "not a blx: {blx:#010x}");
+        let disp = (((blx & 0x00ff_ffff) << 8) as i32 >> 6) as i64 + ((blx >> 23) & 2) as i64;
+        let helper_va = (SPLICE_VA as i64 + 4 + 8 + disp) as u64;
+        assert!(helper_va >= INJECT_BASE, "helper not in the injected segment");
+        let hoff = bin.va_to_offset(helper_va).unwrap();
+        assert_eq!(&bin.data()[hoff..hoff + T32_HELPER.len()], &T32_HELPER);
+
+        // The same call to an A32 helper stays the `bl` it was compiled as.
+        let rlib = build_rlib_arm(SPLICE_VA, (0, Some("$a")), (0, Some("$a")), None);
+        let (bin, _) = run_link_on(&crafted_target_arm(), "rlib_arm_bl", &rlib);
+        let bl = u32::from_le_bytes(bin.data()[0x1004..0x1008].try_into().unwrap());
+        assert_eq!(bl >> 24, 0xeb, "not a bl: {bl:#010x}");
+    }
+
+    /// `blx <label>` arrived with ARMv5T. A crate compiled for ARMv4T (an
+    /// ARM7TDMI) gets no `blx` written into it, which that CPU would take as
+    /// an undefined instruction: the call is refused, naming the way round.
+    /// From ARMv5T on, and for an object that does not say, it is linked.
+    #[test]
+    fn test_link_rlib_arm_writes_no_blx_for_armv4t() {
+        let rlib = |cpu_arch| build_rlib_arm(SPLICE_VA, (0, Some("$a")), (1, Some("$t")), cpu_arch);
+        // 2 is ARMv4T, 3 ARMv5T, 10 ARMv7.
+        let msg = link_err_on(&crafted_target_arm(), "rlib_arm_v4t", &rlib(Some(2)));
+        assert!(msg.contains("relocation against \"helper\""), "{msg}");
+        assert!(msg.contains("ARMv4T") && msg.contains("through a pointer"), "{msg}");
+        for cpu_arch in [3, 10] {
+            let rlib = rlib(Some(cpu_arch));
+            let (bin, _) = run_link_on(&crafted_target_arm(), "rlib_arm_v5t", &rlib);
+            assert_eq!(bin.data()[0x1007] >> 1, 0x7d, "ARM arch {cpu_arch}: not a blx");
+        }
+        // An A32 callee needs no `blx`, whatever the CPU.
+        let rlib = build_rlib_arm(SPLICE_VA, (0, Some("$a")), (0, Some("$a")), Some(2));
+        let (bin, _) = run_link_on(&crafted_target_arm(), "rlib_arm_v4t_bl", &rlib);
+        assert_eq!(bin.data()[0x1007], 0xeb);
+    }
+
+    /// A splice compiled as Thumb is refused, whichever of its two marks says
+    /// so: the item's own symbol with bit 0 set, or a `$t` mapping symbol.
+    ///
+    /// Everything resplice writes on 32-bit ARM is A32, and the target calls
+    /// the range in the state of the function it held. A Thumb leaf that fit
+    /// its range was written over an A32 function and reported as applied;
+    /// the patched program ran its bytes as A32 instructions and returned the
+    /// wrong value.
+    #[test]
+    fn test_link_rlib_arm_refuses_a_thumb_splice() {
+        for (tag, splice) in [
+            ("rlib_arm_thumb_sym", (1, None)),
+            ("rlib_arm_thumb_map", (0, Some("$t"))),
+            ("rlib_arm_thumb_map_suffix", (0, Some("$t.3"))),
+        ] {
+            let rlib = build_rlib_arm(SPLICE_VA, splice, (0, Some("$a")), None);
+            let msg = link_err_on(&crafted_target_arm(), tag, &rlib);
+            assert!(msg.contains("compiled as Thumb (T32) code"), "{tag}: {msg}");
+            assert!(
+                msg.contains(&format!("splice {SPLICE_VA:#x}..{:#x}", SPLICE_VA + 0x20)),
+                "{tag}: {msg}"
+            );
+            assert!(msg.contains("`arm*` triple"), "{tag}: {msg}");
+        }
+
+        // An A32 splice over a range 2 bytes off a word boundary is over a
+        // Thumb function, which is all a target with no symbol table can be
+        // told about it.
+        let rlib = build_rlib_arm(SPLICE_VA + 2, (0, Some("$a")), (0, Some("$a")), None);
+        let msg = link_err_on(&crafted_target_arm(), "rlib_arm_thumb_range", &rlib);
+        assert!(msg.contains("instruction boundary"), "{msg}");
+        assert!(msg.contains("is Thumb (T32) code"), "{msg}");
     }
 
     /// Every aarch64 instruction is a 4-byte word on a 4-byte boundary. A code

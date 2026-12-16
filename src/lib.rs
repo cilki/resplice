@@ -1179,6 +1179,17 @@ impl Binary {
             );
         }
 
+        if let Some(marked) = self.thumb_code_at(shdrs, va) {
+            bail!(
+                "code splice {va:#x}..{end:#x} replaces Thumb (T32) code: {marked}. On \
+                 32-bit ARM resplice writes A32 code only -- its NOP fill and its \
+                 trampoline are A32 instructions, and it resolves none of the Thumb \
+                 relocations -- while the target enters this range in Thumb state, so \
+                 it would run the replacement's A32 instructions as Thumb ones. Thumb \
+                 code cannot be spliced; only the target's A32 functions can be replaced"
+            );
+        }
+
         if let Some((name, entry)) = self.function_entry_within(shdrs, va, end) {
             bail!(
                 "code splice {va:#x}..{end:#x} covers the entry of `{name}` at {entry:#x}, \
@@ -1190,6 +1201,91 @@ impl Binary {
             );
         }
         Ok(())
+    }
+
+    /// What in the target's symbol tables says the code at `va` is Thumb (T32)
+    /// rather than A32, when something does. `None` for any other
+    /// architecture, and for a target that does not say.
+    ///
+    /// A 32-bit ARM image mixes the two encodings function by function, and
+    /// everything written over `[begin, end)` is A32: the replacement, its NOP
+    /// fill, the trampoline. Written over a Thumb function that was reported
+    /// as applied, and the patched program then ran those A32 words as Thumb
+    /// instructions -- garbage output and a segfault, in a caller that had
+    /// nothing wrong with it.
+    ///
+    /// Two things mark Thumb code, and either is enough:
+    ///
+    /// - A function symbol (`STT_FUNC`) whose address has bit 0 set. Only one
+    ///   whose entry is `va` itself is consulted: the nearest function *below*
+    ///   says nothing about a range that is not its own, and in a stripped
+    ///   image, with only `.dynsym` left, that neighbour can be a long way off.
+    /// - The mapping symbols a linker keeps in `.symtab`: `$t` opens a run of
+    ///   Thumb code, `$a` of A32 code and `$d` of data, each optionally
+    ///   followed by `.<anything>`. The nearest `$a` or `$t` at or below `va`
+    ///   says which the code there is, which also covers a range that starts
+    ///   inside a function.
+    fn thumb_code_at(&self, shdrs: &[Shdr], va: u64) -> Option<String> {
+        use goblin::elf::section_header::{SHN_UNDEF, SHT_DYNSYM, SHT_SYMTAB};
+        use goblin::elf::sym::{STT_FUNC, STT_NOTYPE};
+        if self.arch != Architecture::Arm {
+            return None;
+        }
+        let c = self.class();
+        // The function entered at `va`: its name, and whether it is Thumb.
+        let mut func: Option<(&str, bool)> = None;
+        // The nearest `$a`/`$t` at or below `va`: its address, and whether it
+        // is the `$t`.
+        let mut mapping: Option<(u64, bool)> = None;
+        for sh in shdrs.iter().filter(|sh| matches!(sh.sh_type, SHT_SYMTAB | SHT_DYNSYM)) {
+            let (Some(table), Some(strtab)) =
+                (self.section_bytes(sh), self.section_bytes_at(shdrs, sh.sh_link as usize))
+            else {
+                continue;
+            };
+            let stride = (sh.sh_entsize as usize).max(c.symsize);
+            for entry in (0..).map_while(|i| {
+                let at = i * stride;
+                table.get(at..at.checked_add(c.symsize)?)
+            }) {
+                if self.endian.read_uint(entry, c.st_shndx, 2) as u32 == SHN_UNDEF {
+                    continue;
+                }
+                let value = self.endian.read_uint(entry, c.st_value, c.word);
+                let name = || strtab_str(strtab, self.endian.read_uint(entry, 0, 4) as usize);
+                match entry[c.st_info] & 0xf {
+                    // A Thumb alias of an A32 entry cannot exist, so the first
+                    // Thumb one settles it.
+                    STT_FUNC if value & !1 == va && !func.is_some_and(|f| f.1) => {
+                        func = Some((name().unwrap_or(""), value & 1 != 0));
+                    }
+                    STT_NOTYPE if value <= va && !mapping.is_some_and(|m| m.0 > value) => {
+                        let thumb = match name().map(str::as_bytes) {
+                            Some([b'$', kind @ (b'a' | b't'), rest @ ..])
+                                if rest.first().is_none_or(|&b| b == b'.') =>
+                            {
+                                *kind == b't'
+                            }
+                            _ => continue,
+                        };
+                        mapping = Some((value, thumb));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match (func, mapping) {
+            (Some((name, true)), _) => Some(format!(
+                "the target's symbol table gives `{name}` the address {:#x}, and bit 0 of \
+                 a function's address marks it as Thumb",
+                va | 1
+            )),
+            (None, Some((at, true))) => Some(format!(
+                "the target's mapping symbol `$t` at {at:#x} marks the code from there on \
+                 as Thumb"
+            )),
+            _ => None,
+        }
     }
 
     /// The lowest function symbol (`STT_FUNC`) of the target's symbol tables
@@ -3882,6 +3978,63 @@ mod tests {
             arm.function_entry_within(&shdrs, 0x40_1100, 0x40_1118),
             Some(("t".into(), 0x40_1114))
         );
+    }
+
+    /// A 32-bit ARM target says which of its code is Thumb in two ways, and a
+    /// code splice over either is refused: everything resplice writes there is
+    /// A32. An A32 splice over a Thumb function at a 4-byte-aligned address
+    /// was reported as applied, and the patched program printed garbage and
+    /// segfaulted.
+    #[test]
+    fn thumb_code_is_recognised_in_an_arm_target() {
+        use goblin::elf::sym::{STT_FUNC, STT_NOTYPE, STT_OBJECT};
+        let syms = [
+            ("$a", STT_NOTYPE, 0x40_1100),
+            ("arm_fn", STT_FUNC, 0x40_1100),
+            ("$t", STT_NOTYPE, 0x40_1114),
+            ("thumb_fn", STT_FUNC, 0x40_1115),
+            ("$d", STT_NOTYPE, 0x40_1124),
+            ("$tx", STT_NOTYPE, 0x40_1128),
+            ("$a.7", STT_NOTYPE, 0x40_1130),
+            ("$t.12", STT_NOTYPE, 0x40_1140),
+            ("odd_object", STT_OBJECT, 0x40_1139),
+        ];
+        let arm = craft_elf(Architecture::Arm, Endian::Little, &syms, &[]);
+        let shdrs = arm.section_headers().unwrap();
+        let at = |va| arm.thumb_code_at(&shdrs, va);
+
+        // A32 code, at its entry and inside it.
+        assert_eq!(at(0x40_1100), None);
+        assert_eq!(at(0x40_1108), None);
+        // A Thumb function's entry is named by its symbol...
+        let entry = at(0x40_1114).expect("thumb_fn is Thumb");
+        assert!(entry.contains("`thumb_fn`") && entry.contains("0x401115"), "{entry}");
+        // ...and a range inside it, or past a literal pool, by the `$t` that
+        // opened it: `$d` and a name that only starts like one change nothing.
+        for va in [0x40_1118, 0x40_1124, 0x40_112c] {
+            let inside = at(va).expect("inside Thumb code");
+            assert!(inside.contains("`$t` at 0x401114"), "{va:#x}: {inside}");
+        }
+        // The suffixed forms count, in both directions.
+        assert_eq!(at(0x40_1130), None);
+        assert!(at(0x40_1144).is_some_and(|m| m.contains("`$t` at 0x401140")));
+        // Bit 0 means Thumb on a function only.
+        assert_eq!(at(0x40_1138), None);
+
+        // Below the first marker nothing is known, so nothing is refused.
+        assert_eq!(at(0x40_10f0), None);
+
+        // Which is what a code splice is held to, and a data splice is not.
+        let splice = |va: u64, exec| arm.refuse_overwriting(&shdrs, va, 8, va as usize, exec);
+        let err = format!("{:#}", splice(0x40_1114, true).unwrap_err());
+        assert!(err.contains("0x401114..0x40111c replaces Thumb (T32) code"), "{err}");
+        assert!(err.contains("`thumb_fn`"), "{err}");
+        assert!(splice(0x40_1114, false).is_ok());
+        assert!(splice(0x40_1100, true).is_ok());
+        // And none of this means anything on another architecture.
+        let a64 = craft_elf(Architecture::Arm64, Endian::Little, &syms, &[]);
+        let shdrs = a64.section_headers().unwrap();
+        assert_eq!(a64.thumb_code_at(&shdrs, 0x40_1114), None);
     }
 
     /// [`craft_elf`] for the ELF64 LE target most of these tests want, with no

@@ -31,7 +31,11 @@ use object::elf::{
     R_AARCH64_MOVW_UABS_G1_NC, R_AARCH64_MOVW_UABS_G2, R_AARCH64_MOVW_UABS_G2_NC,
     R_AARCH64_MOVW_UABS_G3, R_AARCH64_PREL32, R_AARCH64_PREL64, R_AARCH64_TSTBR14,
     R_ARM_ABS32, R_ARM_CALL, R_ARM_GOT_PREL, R_ARM_JUMP24, R_ARM_MOVT_ABS, R_ARM_MOVW_ABS_NC,
-    R_ARM_PC24, R_ARM_REL32, R_MIPS_26, R_MIPS_32, R_MIPS_64, R_MIPS_HI16, R_MIPS_LO16, R_MIPS_PC16,
+    R_ARM_PC24, R_ARM_REL32, R_ARM_THM_ABS5, R_ARM_THM_ALU_PREL_11_0, R_ARM_THM_JUMP19,
+    R_ARM_THM_JUMP24, R_ARM_THM_JUMP6, R_ARM_THM_MOVT_ABS, R_ARM_THM_MOVT_PREL,
+    R_ARM_THM_MOVW_ABS_NC, R_ARM_THM_MOVW_PREL_NC, R_ARM_THM_PC11, R_ARM_THM_PC12, R_ARM_THM_PC22,
+    R_ARM_THM_PC8, R_ARM_THM_PC9, R_ARM_THM_XPC22, R_MIPS_26, R_MIPS_32, R_MIPS_64, R_MIPS_HI16,
+    R_MIPS_LO16, R_MIPS_PC16,
     R_X86_64_32, R_X86_64_32S, R_X86_64_64, R_X86_64_GOTPCREL, R_X86_64_GOTPCRELX, R_X86_64_PC32,
     R_X86_64_PC64, R_X86_64_PLT32, R_X86_64_REX_GOTPCRELX,
 };
@@ -220,6 +224,13 @@ pub fn is_branch(arch: Architecture, r_type: RelocationType) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Whether a 32-bit ARM relocation of this type sits on an A32 branch (`b`,
+/// `bl` or `blx`), which is what has to change instruction set when its
+/// symbol is a Thumb function. See [`apply_arm`].
+pub fn is_arm_branch(r_type: RelocationType) -> bool {
+    matches!(r_type, R_ARM_CALL | R_ARM_JUMP24 | R_ARM_PC24)
 }
 
 /// Machine code, to be placed at `stub_va`, that jumps to whatever address the
@@ -940,9 +951,52 @@ fn apply_arm(
             endian.write_uint(buf, off, 4, (s as i64 + a - p as i64) as u32 as u64);
         }
         R_ARM_CALL | R_ARM_JUMP24 | R_ARM_PC24 => {
-            let a = (((insn & 0x00ff_ffff) << 8) as i32 >> 8) as i64 * 4; // sign-extend imm24<<2
-            let imm24 = branch_imm(s as i64 + a - p as i64, 24, "arm branch")?;
-            patch_insn(endian, buf, off, 0x00ff_ffff, imm24);
+            // `blx <label>` is the one branch with no condition field: its top
+            // bits are 1111 101H, and H is bit 1 of the displacement, which a
+            // Thumb callee on a 2-byte boundary needs and an A32 one never has.
+            let is_blx = insn >> 25 == 0x7d;
+            let mut a = (((insn & 0x00ff_ffff) << 8) as i32 >> 8) as i64 * 4; // sign-extend imm24<<2
+            if is_blx {
+                a |= ((insn >> 23) & 2) as i64;
+            }
+            // Bit 0 of a function's address is not part of the address: it
+            // says the function is Thumb (T32) code, to be entered in Thumb
+            // state. A32 code gets there with `blx`, which a linker turns an
+            // unconditional `bl` into -- and nothing else: a `b` or a
+            // conditional branch stays in A32 state and would run the Thumb
+            // function's bytes as A32 instructions.
+            let thumb = s & 1 != 0;
+            let x = (s & !1) as i64 + a - p as i64;
+            if !thumb {
+                let imm24 = branch_imm(x, 24, "arm branch")?;
+                // The other way round: a `blx` written against what turns out
+                // to be A32 code must not switch state, so it becomes a `bl`.
+                let (mask, value) =
+                    if is_blx { (!0, 0xeb00_0000 | imm24) } else { (0x00ff_ffff, imm24) };
+                patch_insn(endian, buf, off, mask, value);
+            } else if is_blx || insn >> 24 == 0xeb {
+                if x & 1 != 0 {
+                    bail!(
+                        "arm `blx` displacement {} to Thumb code is not 2-byte aligned",
+                        signed_hex(x.into())
+                    );
+                }
+                let imm24 = branch_imm(x & !2, 24, "arm branch")?;
+                let h = (x as u32 & 2) << 23;
+                patch_insn(endian, buf, off, !0, 0xfa00_0000 | h | imm24);
+            } else {
+                bail!(
+                    "this branches to Thumb (T32) code -- the callee's address {s:#x} has \
+                     bit 0 set, which marks a Thumb function -- but the instruction is {}, \
+                     which stays in A32 state and would run the callee's bytes as A32 \
+                     instructions. Only an unconditional `bl` can be turned into the `blx` \
+                     that switches. rustc compiles a call in tail position into a `b`: \
+                     call the function through a pointer instead \
+                     (`core::hint::black_box(f as unsafe extern \"C\" fn(_) -> _)(x)`), \
+                     which loads the address with its Thumb bit and switches on the branch",
+                    if insn >> 28 == 0xe { "a `b`" } else { "a conditional branch" }
+                );
+            }
         }
         R_ARM_MOVW_ABS_NC | R_ARM_MOVT_ABS => {
             let a = (((insn & 0xf0000) >> 4) | (insn & 0xfff)) as i16 as i64;
@@ -960,6 +1014,31 @@ fn apply_arm(
             let a = insn as i32 as i64;
             endian.write_uint(buf, off, 4, (g as i64 + a - p as i64) as u32 as u64);
         }
+        // What only Thumb code carries. Thumb splices are refused before any
+        // relocation is looked at, so this is a helper the splice reaches:
+        // one marked `#[instruction_set(arm::t32)]`, or Thumb assembly.
+        R_ARM_THM_ABS5
+        | R_ARM_THM_PC22
+        | R_ARM_THM_PC8
+        | R_ARM_THM_XPC22
+        | R_ARM_THM_JUMP24
+        | R_ARM_THM_MOVW_ABS_NC
+        | R_ARM_THM_MOVT_ABS
+        | R_ARM_THM_MOVW_PREL_NC
+        | R_ARM_THM_MOVT_PREL
+        | R_ARM_THM_JUMP19
+        | R_ARM_THM_JUMP6
+        | R_ARM_THM_ALU_PREL_11_0
+        | R_ARM_THM_PC12
+        | R_ARM_THM_PC11
+        | R_ARM_THM_PC9 => bail!(
+            "unsupported arm relocation type {}: it is one only Thumb (T32) code carries, \
+             so the section holding it was compiled as Thumb, and on 32-bit ARM resplice \
+             resolves the A32 relocations only. Compile that code as A32: build the \
+             replacement crate for an `arm*` triple rather than a `thumb*` one, and \
+             leave `#[instruction_set(arm::t32)]` off what a splice reaches",
+            r_type.0
+        ),
         other => return Err(unsupported("arm", other)),
     }
     Ok(())
@@ -1687,6 +1766,69 @@ mod tests {
             insn(a, le, R_ARM_MOVT_ABS, 0xe340_0000, 0x1234_5678, 0, 0, None, true, None),
             0xe341_0234
         );
+    }
+
+    /// A32 code enters a Thumb function with `blx`, and a linker is what puts
+    /// it there: the compiler writes `bl` against a symbol whose address has
+    /// bit 0 set. Resolved as a plain `bl` that was "displacement 0x131 is not
+    /// 4-byte aligned", about a call to a function the target defines.
+    #[test]
+    fn arm_call_to_thumb_code_becomes_blx() {
+        let a = Architecture::Arm;
+        let le = Endian::Little;
+        // `bl` with the -8 a REL object keeps in its field.
+        const BL: u32 = 0xebff_fffe;
+        let call = |base, s| insn(a, le, R_ARM_CALL, base, s, 0, 0x1000, None, true, None);
+        // A32 callee: still a `bl`.
+        assert_eq!(call(BL, 0x2000), 0xeb00_03fe);
+        // Thumb callee on a 4-byte boundary, and one 2 bytes past it, which
+        // only `blx`'s H bit (bit 24) can express.
+        assert_eq!(call(BL, 0x2001), 0xfa00_03fe);
+        assert_eq!(call(BL, 0x2003), 0xfb00_03fe);
+        // Backwards, across the sign of the immediate.
+        assert_eq!(call(BL, 0x0803), 0xfbff_fdfe);
+        // A `blx` written against an A32 function must not switch state, and
+        // one written with H set carries it as part of its addend.
+        assert_eq!(call(0xfaff_fffe, 0x2000), 0xeb00_03fe);
+        assert_eq!(call(0xfbff_fffe, 0x2001), 0xfb00_03fe);
+
+        // Nothing but an unconditional `bl` can switch: a tail call's `b`, a
+        // conditional `bl` and a call out of reach are refused, not encoded.
+        let err = |r_type, base: u32, s| {
+            let mut buf = base.to_le_bytes();
+            let e = apply(a, le, r_type, &mut buf, 0, s, 0, 0x1000, None, true, None).unwrap_err();
+            assert_eq!(buf, base.to_le_bytes(), "a refused relocation wrote its field");
+            format!("{e:#}")
+        };
+        let msg = err(R_ARM_JUMP24, 0xeaff_fffe, 0x2001);
+        assert!(msg.contains("Thumb") && msg.contains("is a `b`"), "{msg}");
+        assert!(msg.contains("0x2001"), "{msg}");
+        let msg = err(R_ARM_JUMP24, 0x1bff_fffe, 0x2001);
+        assert!(msg.contains("a conditional branch"), "{msg}");
+        // An older assembler's `R_ARM_PC24` is on `bl` and `b` alike, and it
+        // is the instruction that decides.
+        assert_eq!(insn(a, le, R_ARM_PC24, BL, 0x2001, 0, 0x1000, None, true, None), 0xfa00_03fe);
+        assert!(err(R_ARM_PC24, 0xeaff_fffe, 0x2001).contains("is a `b`"));
+        let msg = err(R_ARM_CALL, BL, 0x0400_2001);
+        assert!(msg.contains("out of reach"), "{msg}");
+    }
+
+    /// A Thumb relocation is named as one, with what to do about the code
+    /// carrying it, rather than by number alone.
+    #[test]
+    fn arm_thumb_relocations_are_refused_as_thumb() {
+        let err = |r_type| {
+            let (a, le) = (Architecture::Arm, Endian::Little);
+            let e = apply(a, le, r_type, &mut [0u8; 4], 0, 0x2000, 0, 0x1000, None, true, None);
+            format!("{:#}", e.unwrap_err())
+        };
+        for r_type in [R_ARM_THM_PC22, R_ARM_THM_JUMP24, R_ARM_THM_MOVW_ABS_NC, R_ARM_THM_MOVT_ABS] {
+            let msg = err(r_type);
+            assert!(msg.contains(&format!("relocation type {}", r_type.0)), "{msg}");
+            assert!(msg.contains("Thumb (T32)") && msg.contains("`arm*` triple"), "{msg}");
+        }
+        // Anything else unknown stays the plain refusal.
+        assert_eq!(err(RelocationType(200)), "unsupported arm relocation type 200");
     }
 
     #[test]

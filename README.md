@@ -641,7 +641,7 @@ Within ELF, how far support goes varies by architecture:
 | --- | --- |
 | x86-64 | Exercised end-to-end by the test suite |
 | AArch64 | Exercised end-to-end by the test suite |
-| ARM (32-bit) | Relocation encoders written from the ABI, unit-tested only |
+| ARM (32-bit) | A32 code only, no Thumb. Relocation encoders written from the ABI, unit-tested only |
 | MIPS / MIPS64 (LE and BE) | As ARM, plus the gaps below |
 | x86 (32-bit) | Detected, but mis-linked — see below |
 
@@ -652,6 +652,20 @@ running it on both. AArch64 is worth running specifically because its 64K
 
 Known gaps:
 
+- **Thumb (T32) code on 32-bit ARM** cannot be spliced. Everything `resplice`
+  writes there is A32 (the NOP fill, the trampoline, the relocations it
+  resolves), and the target enters a range in the instruction set of the
+  function it held. So a splice compiled as Thumb is refused, and so is a range
+  the target's symbol table marks as Thumb code: a function symbol with bit 0
+  of its address set, or a `$t` mapping symbol. Build the replacement crate for
+  an `arm*` triple (`armv7-unknown-linux-gnueabihf`), not a `thumb*` one, and
+  replace the target's A32 functions only. A stripped target has no such marks,
+  and there only a range off a 4-byte boundary is caught. An A32 splice can
+  still *call* a Thumb function, the target's or one of the crate's own: its
+  `bl` becomes the `blx` a linker would have made it. Two calls cannot be made
+  that way and are refused: one in tail position, which compiles into a `b`
+  that cannot switch instruction set, and any from a crate compiled for
+  ARMv4T, which has no `blx`. Make those through a function pointer.
 - **MIPS `$gp`-relative GOT relocations** (`R_MIPS_GOT16` and friends) index
   the target's own GOT, which the injected segment cannot extend, so they are
   rejected rather than mis-resolved. Splices that only call target-*defined*
