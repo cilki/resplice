@@ -786,13 +786,44 @@ impl Binary {
     /// mode — so without this the output is unrunnable and the caller has to
     /// know to `chmod +x` it. An output path that already exists is overwritten
     /// mode and all, so the result does not depend on what was there before.
+    ///
+    /// The image is written to a temporary file beside `path` and renamed over
+    /// it, rather than written into `path` itself. Writing in place truncated
+    /// the existing file first, which went wrong in exactly the case of
+    /// patching a binary in place (`resplice prog splices.rlib prog`): while
+    /// `prog` was running the kernel refused the write ("Text file busy"), and
+    /// a write that failed partway -- a full disk, an interrupted run -- left
+    /// the original destroyed and the patched copy incomplete. The rename
+    /// replaces the file whole or not at all, and a running copy keeps the
+    /// image it was started from. A symlink at `path` is followed, so it is the
+    /// file it points at that gets replaced, as it was when written in place.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
         let path = path.as_ref();
-        fs::write(path, &self.data)
-            .with_context(|| format!("failed to write {}", path.display()))?;
-        if let Some(perms) = self.perms.clone() {
-            fs::set_permissions(path, perms)
-                .with_context(|| format!("failed to set permissions on {}", path.display()))?;
+        let dest = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+            }
+            _ => path.to_path_buf(),
+        };
+        let name = match dest.file_name() {
+            Some(name) if !dest.is_dir() => name,
+            _ => bail!("failed to write {}: it is a directory", path.display()),
+        };
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(".resplice-{}", std::process::id()));
+        let tmp = dest.with_file_name(tmp_name);
+
+        let written = (|| -> std::io::Result<()> {
+            fs::write(&tmp, &self.data)?;
+            if let Some(perms) = self.perms.clone() {
+                fs::set_permissions(&tmp, perms)?;
+            }
+            fs::rename(&tmp, &dest)
+        })();
+        if let Err(e) = written {
+            fs::remove_file(&tmp).ok();
+            return Err(e).with_context(|| format!("failed to write {}", path.display()));
         }
         Ok(())
     }
@@ -2464,6 +2495,48 @@ mod tests {
         fs::set_permissions(&stale, fs::Permissions::from_mode(0o600)).unwrap();
         binary.save(&stale).unwrap();
         assert_eq!(fs::metadata(&stale).unwrap().permissions().mode() & 0o777, 0o755);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Saving over an existing file replaces it rather than rewriting it: a
+    /// running copy of the target (here, an open handle on it) keeps the image
+    /// it had, a symlink is followed rather than replaced, no temporary file is
+    /// left behind, and a directory is refused by name.
+    #[cfg(unix)]
+    #[test]
+    fn save_replaces_the_output_instead_of_rewriting_it() {
+        use std::io::Read;
+
+        let dir = std::env::temp_dir().join(format!("resplice_replace_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("prog");
+        fs::write(&original, b"old image").unwrap();
+        let mut running = fs::File::open(&original).unwrap();
+
+        let binary = Binary::new(create_minimal_elf(), Architecture::X86_64, Endian::Little);
+        binary.save(&original).unwrap();
+        assert_eq!(fs::read(&original).unwrap(), create_minimal_elf());
+        let mut seen = Vec::new();
+        running.read_to_end(&mut seen).unwrap();
+        assert_eq!(seen, b"old image", "the file under a running copy was rewritten");
+
+        let link = dir.join("link");
+        std::os::unix::fs::symlink("prog", &link).unwrap();
+        fs::write(&original, b"old image").unwrap();
+        binary.save(&link).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&original).unwrap(), create_minimal_elf());
+
+        let err = binary.save(&dir).unwrap_err();
+        assert!(err.to_string().contains("is a directory"), "{err}");
+
+        let mut names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["link", "prog"]);
 
         fs::remove_dir_all(&dir).ok();
     }
