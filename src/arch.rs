@@ -80,6 +80,21 @@ impl Endian {
     }
 }
 
+/// Byte order of the instruction words of `arch` in a target whose data is in
+/// `endian` order.
+///
+/// The two are the same everywhere but AArch64, whose instructions are
+/// little-endian whatever the data byte order: an `aarch64_be` image and its
+/// object files hold big-endian data and little-endian code. Encoding a
+/// branch or a NOP in the data byte order there writes the same word
+/// byte-swapped, which is a different instruction.
+pub fn insn_endian(arch: Architecture, endian: Endian) -> Endian {
+    match arch {
+        Architecture::Arm64 => Endian::Little,
+        _ => endian,
+    }
+}
+
 /// GOT-slot width for a target of the given pointer size.
 pub fn got_slot_width(is_64: bool) -> usize {
     if is_64 {
@@ -152,6 +167,7 @@ pub fn relax_got(
             if a != 0 || off.checked_add(4).is_none_or(|end| end > buf.len()) {
                 return None;
             }
+            let endian = insn_endian(arch, endian);
             let insn = endian.read_uint(buf, off, 4) as u32;
             match r_type {
                 // ADRP: op=1, bits 28:24 = 10000.
@@ -246,7 +262,7 @@ pub fn import_stub(
         Architecture::Arm64 => {
             let mut code = vec![0u8; 12];
             for (i, insn) in [0x9000_0010u32, 0xf940_0210, 0xd61f_0200].into_iter().enumerate() {
-                endian.write_uint(&mut code, i * 4, 4, insn as u64);
+                insn_endian(arch, endian).write_uint(&mut code, i * 4, 4, insn as u64);
             }
             (
                 code,
@@ -640,6 +656,10 @@ fn apply_aarch64(
     p: u64,
     got_va: Option<u64>,
 ) -> Result<()> {
+    // `endian` is the data byte order, which the word relocations below are
+    // written in; every other one patches an instruction, which is
+    // little-endian even in an `aarch64_be` image.
+    let code = insn_endian(Architecture::Arm64, endian);
     let page = |x: i64| x & !0xfff;
     // The ABI's range for both 32-bit word relocations is -2^31 <= X < 2^32:
     // the field holds either representation of a 32-bit value, and nothing
@@ -663,7 +683,7 @@ fn apply_aarch64(
         }
         R_AARCH64_CALL26 | R_AARCH64_JUMP26 => {
             let imm26 = branch_imm(s as i64 + a - p as i64, 26, "aarch64 branch")?;
-            patch_insn(endian, buf, off, 0x03ff_ffff, imm26);
+            patch_insn(code, buf, off, 0x03ff_ffff, imm26);
         }
         // The other instructions that take a label. rustc reaches another
         // section through `bl`/`b` and `adrp` only, so these come from
@@ -676,13 +696,13 @@ fn apply_aarch64(
         R_AARCH64_CONDBR19 => {
             let imm19 = branch_imm(s as i64 + a - p as i64, 19, "aarch64 conditional branch")
                 .map_err(|e| short_reach(e, BRANCH_OVER_B))?;
-            patch_insn(endian, buf, off, 0x7ffff << 5, imm19 << 5);
+            patch_insn(code, buf, off, 0x7ffff << 5, imm19 << 5);
         }
         // tbz, tbnz: imm14 in bits 18:5, counting instructions.
         R_AARCH64_TSTBR14 => {
             let imm14 = branch_imm(s as i64 + a - p as i64, 14, "aarch64 test-and-branch")
                 .map_err(|e| short_reach(e, BRANCH_OVER_B))?;
-            patch_insn(endian, buf, off, 0x3fff << 5, imm14 << 5);
+            patch_insn(code, buf, off, 0x3fff << 5, imm14 << 5);
         }
         // `ldr xN, sym`, the load of a PC-relative literal: the field of a
         // conditional branch, counting 4-byte words.
@@ -691,7 +711,7 @@ fn apply_aarch64(
                 .map_err(|e| {
                     short_reach(e, "`adrp` and a load from `:lo12:` of it, which reach ±4GB")
                 })?;
-            patch_insn(endian, buf, off, 0x7ffff << 5, imm19 << 5);
+            patch_insn(code, buf, off, 0x7ffff << 5, imm19 << 5);
         }
         // ADR: ADRP's immediate, holding the byte displacement itself rather
         // than a page count.
@@ -707,16 +727,16 @@ fn apply_aarch64(
                     "`adrp` and an `add` of `:lo12:`, which reach ±4GB",
                 ));
             }
-            adr_imm(endian, buf, off, x);
+            adr_imm(code, buf, off, x);
         }
         // ADRP: page offset of (S + A) relative to the page of P.
         R_AARCH64_ADR_PREL_PG_HI21 => {
             let x = page(s as i64 + a) - page(p as i64);
-            adrp(endian, buf, off, x)?;
+            adrp(code, buf, off, x)?;
         }
         R_AARCH64_ADD_ABS_LO12_NC => {
             let imm = ((s as i64 + a) & 0xfff) as u32;
-            patch_insn(endian, buf, off, 0xfff << 10, imm << 10);
+            patch_insn(code, buf, off, 0xfff << 10, imm << 10);
         }
         R_AARCH64_LDST8_ABS_LO12_NC
         | R_AARCH64_LDST16_ABS_LO12_NC
@@ -731,18 +751,18 @@ fn apply_aarch64(
                 _ => 4,
             };
             let imm = (((s as i64 + a) & 0xfff) as u32) >> scale;
-            patch_insn(endian, buf, off, 0xfff << 10, imm << 10);
+            patch_insn(code, buf, off, 0xfff << 10, imm << 10);
         }
         // GOT: the ADRP/LDR pair addresses the synthesized slot holding S.
         R_AARCH64_ADR_GOT_PAGE => {
             let g = got_va.ok_or_else(|| anyhow!("missing GOT slot for ADR_GOT_PAGE"))?;
             let x = page(g as i64 + a) - page(p as i64);
-            adrp(endian, buf, off, x)?;
+            adrp(code, buf, off, x)?;
         }
         R_AARCH64_LD64_GOT_LO12_NC => {
             let g = got_va.ok_or_else(|| anyhow!("missing GOT slot for LD64_GOT_LO12"))?;
             let imm = (((g as i64 + a) & 0xff8) as u32) >> 3;
-            patch_insn(endian, buf, off, 0xfff << 10, imm << 10);
+            patch_insn(code, buf, off, 0xfff << 10, imm << 10);
         }
         // The tiny code model's GOT load, `ldr xN, :got:sym`: a literal load
         // whose literal is the slot.
@@ -757,10 +777,10 @@ fn apply_aarch64(
                          `-C code-model=tiny`) emits",
                     )
                 })?;
-            patch_insn(endian, buf, off, 0x7ffff << 5, imm19 << 5);
+            patch_insn(code, buf, off, 0x7ffff << 5, imm19 << 5);
         }
         other => match movw(other) {
-            Some(m) => apply_movw(endian, other, m, buf, off, s, a, p)?,
+            Some(m) => apply_movw(code, other, m, buf, off, s, a, p)?,
             None => return Err(unsupported("aarch64", other)),
         },
     }
@@ -1182,6 +1202,55 @@ mod tests {
         assert_eq!(Endian::Big.read_uint(&b, 0, 4), 0x1122_3344);
         Endian::Little.write_uint(&mut b, 0, 8, 0x1122_3344_5566_7788);
         assert_eq!(Endian::Little.read_uint(&b, 0, 8), 0x1122_3344_5566_7788);
+    }
+
+    /// An `aarch64_be` object holds little-endian instructions and big-endian
+    /// data, so a relocation that patches an instruction writes the same bytes
+    /// as on aarch64, and only the data words follow the byte order. Encoding
+    /// `bl helper` in the data byte order turned it into `and w0, w0, #1`.
+    #[test]
+    fn aarch64_be_patches_instructions_little_endian_and_data_big_endian() {
+        let a = Architecture::Arm64;
+        let both = |r_type, base: u32, s, p, got: Option<u64>| {
+            let mut out = [[0u8; 4]; 2];
+            for (endian, buf) in [Endian::Little, Endian::Big].into_iter().zip(&mut out) {
+                *buf = base.to_le_bytes();
+                apply(a, endian, r_type, buf, 0, s, 0, p, got, false, None).unwrap();
+            }
+            assert_eq!(out[0], out[1], "relocation type {}", r_type.0);
+            u32::from_le_bytes(out[0])
+        };
+        // bl 0x400198 from 0x400150, as in a real aarch64_be splice.
+        assert_eq!(both(R_AARCH64_CALL26, 0x9400_0000, 0x40_0198, 0x40_0150, None), 0x9400_0012);
+        // adrp x9, TABLE; add x9, x9, :lo12:TABLE
+        assert_eq!(
+            both(R_AARCH64_ADR_PREL_PG_HI21, 0x9000_0009, 0x41_0328, 0x40_0158, None),
+            0x9000_0089
+        );
+        assert_eq!(
+            both(R_AARCH64_ADD_ABS_LO12_NC, 0x9100_0129, 0x41_0328, 0x40_015c, None),
+            0x910c_a129
+        );
+        both(R_AARCH64_CONDBR19, 0x3400_0000, 0x40_0200, 0x40_0100, None);
+        both(R_AARCH64_LD64_GOT_LO12_NC, 0xf940_0128, 0, 0x40_0100, Some(0x41_0010));
+        both(R_AARCH64_MOVW_UABS_G1_NC, 0xf2a0_0009, 0x12_3456_7890, 0, None);
+
+        // A pointer in data is big-endian.
+        let mut word = [0u8; 8];
+        apply(a, Endian::Big, R_AARCH64_ABS64, &mut word, 0, 0x40_0198, 0, 0, None, false, None)
+            .unwrap();
+        assert_eq!(word, 0x40_0198u64.to_be_bytes());
+
+        // The GOT relaxation reads the instruction it rewrites the same way,
+        // and an import stub is the same code.
+        let mut ldr = 0xf940_0128u32.to_le_bytes();
+        let t = relax_got(a, Endian::Big, R_AARCH64_LD64_GOT_LO12_NC, 0, &mut ldr, 0);
+        assert_eq!(t, Some(R_AARCH64_ADD_ABS_LO12_NC));
+        assert_eq!(u32::from_le_bytes(ldr), 0x9100_0128);
+        assert_eq!(
+            import_stub(a, Endian::Big, 0x40_1000, 0x41_0010).unwrap(),
+            import_stub(a, Endian::Little, 0x40_1000, 0x41_0010).unwrap()
+        );
     }
 
     /// aarch64's GOT pair relaxes to `adrp` + `add` addressing the symbol

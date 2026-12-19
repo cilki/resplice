@@ -706,7 +706,7 @@ impl Binary {
     }
 
     /// Get the NOP instruction bytes for the current architecture, encoded in
-    /// the target's byte order: a four-byte buffer and the length of it the
+    /// the target's instruction byte order: a four-byte buffer and the length of it the
     /// instruction occupies.
     ///
     /// By value rather than as a `Vec`: the NOP fill runs once per splice, and
@@ -721,10 +721,11 @@ impl Binary {
         }
     }
 
-    /// Encode a 32-bit instruction word in the target's byte order.
+    /// Encode a 32-bit instruction word in the target's instruction byte
+    /// order, which on AArch64 is little-endian even when its data is not.
     fn encode_insn(&self, insn: u32) -> [u8; 4] {
         let mut b = [0u8; 4];
-        self.endian.write_uint(&mut b, 0, 4, insn as u64);
+        arch::insn_endian(self.arch, self.endian).write_uint(&mut b, 0, 4, insn as u64);
         b
     }
 
@@ -2582,15 +2583,21 @@ mod tests {
     }
 
     /// The four-byte NOP of the fixed-width architectures is written a whole
-    /// instruction at a time, in the target's byte order, and a tail that does
-    /// not end on an instruction boundary holds as much of one as fits -- the
-    /// same bytes the one-instruction-at-a-time fill produced.
+    /// instruction at a time, in the target's instruction byte order, and a
+    /// tail that does not end on an instruction boundary holds as much of one
+    /// as fits -- the same bytes the one-instruction-at-a-time fill produced.
+    /// AArch64 code is little-endian in a big-endian image too; elsewhere
+    /// code follows the data byte order (here ARM's, as a BE32 image has it).
     #[test]
     fn test_patch_bytes_nop_fill_keeps_word_alignment_and_a_partial_tail() {
-        let nop_le = 0xd503_201fu32.to_le_bytes();
-        let nop_be = 0xd503_201fu32.to_be_bytes();
-        for (endian, nop) in [(Endian::Little, nop_le), (Endian::Big, nop_be)] {
-            let mut binary = Binary::new(vec![0xcc; 64], Architecture::Arm64, endian);
+        let a64_nop = 0xd503_201fu32.to_le_bytes();
+        let arm_nop_be = 0xe1a0_0000u32.to_be_bytes();
+        for (arch, endian, nop) in [
+            (Architecture::Arm64, Endian::Little, a64_nop),
+            (Architecture::Arm64, Endian::Big, a64_nop),
+            (Architecture::Arm, Endian::Big, arm_nop_be),
+        ] {
+            let mut binary = Binary::new(vec![0xcc; 64], arch, endian);
 
             // Two bytes of code, then a 13-byte tail: three whole NOPs and the
             // first byte of a fourth.
