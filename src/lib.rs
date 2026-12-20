@@ -625,6 +625,34 @@ impl Binary {
         if arch.is_64() != is_64 {
             return Err(anyhow!("ELF class contradicts machine type {machine}"));
         }
+        // A big-endian ARM image linked for ARMv6 and later is BE8: the linker
+        // (`--be8`) byte-swaps every instruction to little-endian and leaves
+        // the data big-endian. The objects rustc compiles for `armeb` are BE32,
+        // instructions big-endian like the data, and resplice copies their code
+        // in as it stands and encodes its NOPs and branches in the data byte
+        // order. Every word it wrote into a BE8 target was the right
+        // instruction byte-swapped -- the splice's `push {r4, lr}` decoded as a
+        // `subeq` -- and the run reported the splices applied. Swapping the
+        // code back means telling it from the literal pools between it, which
+        // only the objects' `$a`/`$d` mapping symbols do, so until that is
+        // done the target is refused. A BE32 image (no `EF_ARM_BE8`) keeps its
+        // instructions big-endian and is unaffected.
+        if arch == Architecture::Arm && endian == Endian::Big {
+            const EF_ARM_EABIMASK: u32 = 0xff00_0000;
+            const EF_ARM_BE8: u32 = 0x0080_0000;
+            let flags = endian.read_uint(data, 0x24, 4) as u32;
+            // The flag is only defined by version 4 of the EABI onwards.
+            if flags & EF_ARM_EABIMASK >= 0x0400_0000 && flags & EF_ARM_BE8 != 0 {
+                bail!(
+                    "target is a big-endian ARM image linked as BE8 (`EF_ARM_BE8`): its \
+                     instructions are little-endian while its data is big-endian, and the \
+                     objects rustc compiles for big-endian ARM hold big-endian instructions. \
+                     resplice cannot convert a splice's code to the target's instruction \
+                     byte order yet, and copying it in as it stands would write every \
+                     instruction byte-swapped"
+                );
+            }
+        }
         // Only a linked image has what a splice is placed with: virtual
         // addresses in a program-header table the loader maps. A relocatable
         // object has neither (its `e_phentsize` is 0, which the program-header
@@ -2450,6 +2478,34 @@ mod tests {
         data[4] = 1; // ELFCLASS32 alongside e_machine = EM_X86_64
         let err = Binary::detect_arch(&data).unwrap_err();
         assert!(err.to_string().contains("contradicts"), "{err}");
+    }
+
+    /// A BE8 image keeps big-endian data but little-endian instructions, which
+    /// the big-endian code of an `armeb` splice would be copied over
+    /// byte-swapped, so it is refused. A BE32 image (no `EF_ARM_BE8`), a
+    /// little-endian one, and a pre-EABI-4 one where the bit means nothing
+    /// are not.
+    #[test]
+    fn detect_arch_refuses_a_be8_arm_image() {
+        let arm = |data_byte: u8, flags: u32| {
+            let mut data = vec![0; 52];
+            data[..4].copy_from_slice(b"\x7fELF");
+            data[4] = 1; // ELFCLASS32
+            data[5] = data_byte;
+            data[6] = 1;
+            let endian = if data_byte == 2 { Endian::Big } else { Endian::Little };
+            endian.write_uint(&mut data, 0x10, 2, 2); // ET_EXEC
+            endian.write_uint(&mut data, 0x12, 2, 40); // EM_ARM
+            endian.write_uint(&mut data, 0x24, 4, flags as u64);
+            Binary::detect_arch(&data)
+        };
+
+        let msg = arm(2, 0x0580_0200).unwrap_err().to_string();
+        assert!(msg.contains("BE8") && msg.contains("byte-swapped"), "{msg}");
+
+        assert_eq!(arm(2, 0x0500_0200).unwrap(), (Architecture::Arm, Endian::Big));
+        assert_eq!(arm(1, 0x0580_0400).unwrap(), (Architecture::Arm, Endian::Little));
+        assert_eq!(arm(2, 0x0080_0000).unwrap(), (Architecture::Arm, Endian::Big));
     }
 
     /// A `.o` or a core dump in the target's place has to be named as such,

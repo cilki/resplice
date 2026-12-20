@@ -660,3 +660,8 @@ Known gaps:
   where the type numbers mean different things (`R_386_32` and `R_X86_64_64`
   are both type 1). An i386 rlib with absolute relocations is therefore
   mis-linked; treat i386 as unsupported until that is fixed.
+- **Big-endian ARM linked as BE8** (`--be8`, the norm for ARMv6 and later)
+  has little-endian instructions and big-endian data, while the objects rustc
+  compiles for `armeb` hold big-endian instructions. Such a target is refused
+  rather than spliced with every instruction byte-swapped. A BE32 image (linked
+  without `--be8`) keeps its instructions big-endian and is spliced normally.
