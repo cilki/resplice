@@ -826,8 +826,22 @@ impl Binary {
     /// replaces the file whole or not at all, and a running copy keeps the
     /// image it was started from. A symlink at `path` is followed, so it is the
     /// file it points at that gets replaced, as it was when written in place.
+    ///
+    /// Only a regular file is replaced, though. An output that exists and is
+    /// anything else -- `/dev/null` for a dry run, `/dev/stdout`, a FIFO a
+    /// reader is waiting on -- is written into as it stands, and its mode is
+    /// left alone. Renaming over one swapped the device node or the pipe for a
+    /// regular file holding the image: run as root, `resplice prog x.rlib
+    /// /dev/null` replaced the system's `/dev/null`, and a FIFO's reader was
+    /// left waiting on a pipe nothing would ever open.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
         let path = path.as_ref();
+        if let Ok(meta) = fs::metadata(path) {
+            if !meta.is_file() && !meta.is_dir() {
+                return fs::write(path, &self.data)
+                    .with_context(|| format!("failed to write {}", path.display()));
+            }
+        }
         let dest = match fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
@@ -2594,6 +2608,51 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["link", "prog"]);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An output that is not a regular file is written into, not replaced: the
+    /// image reaches the reader of a FIFO, which is still a FIFO with its own
+    /// mode afterwards, and no temporary file is left beside it. (A FIFO stands
+    /// in for `/dev/null` and `/dev/stdout`, which a test cannot safely risk.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn save_writes_into_an_output_that_is_not_a_regular_file() {
+        use std::io::Read;
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+        let dir = std::env::temp_dir().join(format!("resplice_fifo_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("out");
+        let made = std::process::Command::new("mkfifo")
+            .arg("-m")
+            .arg("600")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        // Opened read-write, which Linux does without waiting for a writer, so
+        // neither side blocks: the image fits in the pipe's buffer, and a save
+        // that replaces the FIFO instead fails the assertions below rather than
+        // hanging the test.
+        let mut reader = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+        let mut binary = Binary::new(create_minimal_elf(), Architecture::X86_64, Endian::Little);
+        binary.perms = Some(fs::Permissions::from_mode(0o755));
+        binary.save(&fifo).unwrap();
+
+        let meta = fs::symlink_metadata(&fifo).unwrap();
+        assert!(meta.file_type().is_fifo(), "the FIFO was replaced");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let mut seen = vec![0; create_minimal_elf().len()];
+        reader.read_exact(&mut seen).unwrap();
+        assert_eq!(seen, create_minimal_elf());
 
         fs::remove_dir_all(&dir).ok();
     }
