@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
-use resplice::{link_rlib, Binary};
-use std::io::{BufWriter, Write};
+use resplice::{link_rlib, Applied, Binary};
+use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -61,17 +61,31 @@ fn run(cli: Cli) -> Result<()> {
     let applied = link_rlib(&mut binary, Path::new(&cli.rlib))?;
     binary.save(&cli.output_binary)?;
 
-    // One line per splice, and a crate that reimplements a few thousand
-    // functions has a few thousand of them. `println!` takes the lock and
-    // flushes once per line -- stdout is line-buffered whenever it is not a
-    // terminal too -- so reporting the work cost a write syscall per splice,
-    // which was a measurable fraction of the whole run. Buffer the report and
-    // flush it once.
-    let output = cli.output_binary.display();
-    let stdout = std::io::stdout();
-    let mut report = BufWriter::new(stdout.lock());
+    // The patched binary is on disk by now, so a reader that stops listening
+    // part-way through the report -- `| head`, `| grep -q trampoline` -- has
+    // cost nothing but the rest of the report. Rust ignores SIGPIPE, so that
+    // surfaces here as an EPIPE write error, and passing it on printed
+    // "error: Broken pipe" and exited 1 after a run that had succeeded, which
+    // fails any pipeline under `set -o pipefail`.
+    match report(std::io::stdout().lock(), &cli.output_binary, &applied) {
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => {}
+        r => r?,
+    }
+    Ok(())
+}
+
+/// Write the summary of what was applied, one line per splice.
+///
+/// A crate that reimplements a few thousand functions has a few thousand of
+/// them. `println!` takes the lock and flushes once per line -- stdout is
+/// line-buffered whenever it is not a terminal too -- so reporting the work
+/// cost a write syscall per splice, which was a measurable fraction of the
+/// whole run. Buffer the report and flush it once.
+fn report(out: impl Write, output: &Path, applied: &[Applied]) -> std::io::Result<()> {
+    let output = output.display();
+    let mut report = BufWriter::new(out);
     writeln!(report, "applied {} splice(s) to {output}:", applied.len())?;
-    for splice in &applied {
+    for splice in applied {
         let how = if splice.trampoline {
             " (trampoline to injected segment)"
         } else {
@@ -83,9 +97,7 @@ fn run(cli: Cli) -> Result<()> {
             splice.begin, splice.end, splice.code_len
         )?;
     }
-    report.flush()?;
-
-    Ok(())
+    report.flush()
 }
 
 fn main() -> ExitCode {

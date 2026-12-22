@@ -705,6 +705,38 @@ testRlibWithoutSplicesIsRefusedAndNothingWritten() {
 	grep -q 'no `#\[Splice\]` items in' "$fixture/err"
 }
 
+## A reader that stops listening to the report is not a failure.
+##
+## The report goes out after the patched binary is written, so `| head` or
+## `| grep -q trampoline` only costs the lines nobody reads. Rust ignores
+## SIGPIPE, so the write fails with EPIPE instead, and that used to come out as
+## `error: Broken pipe (os error 32)` and exit status 1 -- failing any pipeline
+## under `set -o pipefail` after a run that had succeeded.
+##
+## A pipe whose reader closed before the first write is a race with `| true`;
+## a FIFO opened for both ends and then stripped of its read ends is not.
+testReportToAClosedPipeIsNotAnError() {
+	newFixture
+	writeComputeAsm 32
+	printf '%s\n' '#include <stdio.h>' 'int compute(void);' \
+		'int main(void){ printf("%d\n", compute()); return 0; }' > "$fixture/prog.c"
+	buildTarget "$fixture/compute.s"
+	symRange compute
+	printf 'use resplice_macros::Splice;\n#[Splice(begin = %d, end = %d)]\npub extern "C" fn compute() -> i32 { 42 }\n' \
+		"$va" "$end" > "$fixture/src/lib.rs"
+	buildFixture
+
+	rm -f "$fixture/fifo"
+	mkfifo "$fixture/fifo"
+	exec 3<>"$fixture/fifo" 4>"$fixture/fifo"
+	exec 3<&-
+	target/release/resplice "$fixture/prog" "$rlib" \
+		"$fixture/prog.patched" >&4 2> "$fixture/err"
+	exec 4>&-
+	[ ! -s "$fixture/err" ]
+	[ "$("$fixture/prog.patched")" = "42" ]
+}
+
 ## The attributes written on a spliced `fn` have to survive `#[Splice]`.
 ##
 ## `#[Splice]` used to rebuild the function from its visibility, signature and
