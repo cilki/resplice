@@ -2383,6 +2383,9 @@ fn link_objects<'d>(
     // displacement rather than an address. See
     // [`Binary::is_position_independent`] and the refusal in the loop below.
     let pie = target.is_position_independent();
+    // The target's own relocated GOT slots, by the address each holds; read
+    // the first time a GOT reference in a PIE target cannot be relaxed.
+    let mut own_got: Option<HashMap<u64, u64>> = None;
 
     // Apply relocations for every included section. A splice that fits is
     // relocated into a private buffer and patched into `[begin, end)` later;
@@ -2598,7 +2601,41 @@ fn link_objects<'d>(
                         got_va = None;
                     }
                 }
-                if got_va.is_some() {
+                // What cannot be relaxed can still load through a slot the
+                // target's own GOT has for the same address, which the loader
+                // relocates: 32-bit ARM has no relaxable GOT form at all, its
+                // GOT load being a literal-pool word that `ldr rN, [pc, rN]`
+                // adds to the PC somewhere else in the function. See
+                // [`Binary::relative_got_slots`]. Read once, and only here.
+                let mut in_target_got = false;
+                if got_va.is_some() && syms[r.sym].undefined {
+                    let own = match &own_got {
+                        Some(own) => own,
+                        None => own_got.insert(target.relative_got_slots()?),
+                    };
+                    if let Some(&slot) = own.get(&s) {
+                        got_va = Some(slot);
+                        in_target_got = true;
+                    }
+                }
+                if got_va.is_some() && !in_target_got {
+                    // The crate's own definition can be moved; the target's
+                    // symbol can only be reached through a slot the target
+                    // has, and it has none holding this address.
+                    let remedy = if syms[r.sym].undefined {
+                        format!(
+                            "reach the target's symbol without a GOT load: the \
+                             target's own `.got` has no slot the loader fills with \
+                             {s:#x} for this one to go through, which it only has \
+                             for a symbol its own code loads through the GOT"
+                        )
+                    } else {
+                        "avoid the indirection: rustc routes a reference through \
+                         the GOT when its definition is in another codegen unit, \
+                         so moving the definition into the module the splice is \
+                         written in makes the reference PC-relative"
+                            .to_string()
+                    };
                     return Err(absolute_in_pie(
                         &format!(
                             "this reference goes through a GOT slot resplice \
@@ -2608,10 +2645,7 @@ fn link_objects<'d>(
                              PC-relative one",
                             r_type.0
                         ),
-                        "avoid the indirection: rustc routes a reference through \
-                         the GOT when its definition is in another codegen unit, \
-                         so moving the definition into the module the splice is \
-                         written in makes the reference PC-relative",
+                        &remedy,
                     ))
                     .with_context(context);
                 }
@@ -4686,7 +4720,22 @@ mod tests {
     ///
     /// The tables are appended past the end of the mapped image, as section
     /// contents nothing loads.
-    fn with_got_slot(mut d: Vec<u8>, name: &str, defined: Option<u64>) -> Vec<u8> {
+    fn with_got_slot(d: Vec<u8>, name: &str, defined: Option<u64>) -> Vec<u8> {
+        with_target_tables(d, name, defined, true)
+    }
+
+    /// `target` with a `.dynsym` naming `name`, defined at `defined` (or only
+    /// imported, for `None`), a `.rela.dyn` holding a `GLOB_DAT` against it at
+    /// [`TARGET_GOT_SLOT`] when `glob_dat` is set, and a `.got` section header
+    /// covering that slot either way. The `.got` header only names the slot's
+    /// place: what the loader puts there comes from `PT_DYNAMIC` (see
+    /// [`with_dynamic`]), not from these sections.
+    fn with_target_tables(
+        mut d: Vec<u8>,
+        name: &str,
+        defined: Option<u64>,
+        glob_dat: bool,
+    ) -> Vec<u8> {
         let w16 = |d: &mut [u8], at: usize, v: u16| d[at..at + 2].copy_from_slice(&v.to_le_bytes());
         let w32 = |d: &mut [u8], at: usize, v: u32| d[at..at + 4].copy_from_slice(&v.to_le_bytes());
         let w64 = |d: &mut [u8], at: usize, v: u64| d[at..at + 8].copy_from_slice(&v.to_le_bytes());
@@ -4703,36 +4752,41 @@ mod tests {
             w64(&mut dynsym, 24 + 8, value);
         }
         // `e_machine` says which architecture's `GLOB_DAT` it is.
-        let glob_dat = match d[0x12] {
+        let glob_dat_type = match d[0x12] {
             183 => object::elf::R_AARCH64_GLOB_DAT,
             _ => object::elf::R_X86_64_GLOB_DAT,
         };
-        let mut rela = vec![0u8; 24];
-        w64(&mut rela, 0, TARGET_GOT_SLOT);
-        w64(&mut rela, 8, (1 << 32) | glob_dat.0 as u64);
-        let shstrtab = b"\0.dynsym\0.dynstr\0.rela.dyn\0.shstrtab\0";
+        let mut rela = vec![0u8; if glob_dat { 24 } else { 0 }];
+        if glob_dat {
+            w64(&mut rela, 0, TARGET_GOT_SLOT);
+            w64(&mut rela, 8, (1 << 32) | glob_dat_type.0 as u64);
+        }
+        let shstrtab = b"\0.dynsym\0.dynstr\0.rela.dyn\0.shstrtab\0.got\0";
 
         let (off_dynsym, off_dynstr) = (d.len(), d.len() + dynsym.len());
         let off_rela = (off_dynstr + dynstr.len() + 7) & !7;
         let off_shstr = off_rela + rela.len();
         let shoff = (off_shstr + shstrtab.len() + 7) & !7;
-        d.resize(shoff + 5 * 64, 0);
+        d.resize(shoff + 6 * 64, 0);
         d[off_dynsym..off_dynstr].copy_from_slice(&dynsym);
         d[off_dynstr..off_dynstr + dynstr.len()].copy_from_slice(&dynstr);
         d[off_rela..off_shstr].copy_from_slice(&rela);
         d[off_shstr..off_shstr + shstrtab.len()].copy_from_slice(shstrtab);
 
-        // (sh_name, sh_type, sh_offset, sh_size, sh_link, sh_entsize)
+        // (sh_name, sh_type, sh_addr, sh_offset, sh_size, sh_link, sh_entsize)
+        let got_off = (TARGET_GOT_SLOT - TARGET_BASE) as usize;
         let shdrs = [
-            (1, 11, off_dynsym, dynsym.len(), 2, 24), // .dynsym -> .dynstr
-            (9, 3, off_dynstr, dynstr.len(), 0, 0),   // .dynstr
-            (17, 4, off_rela, rela.len(), 1, 24),     // .rela.dyn -> .dynsym
-            (27, 3, off_shstr, shstrtab.len(), 0, 0), // .shstrtab
+            (1, 11, 0, off_dynsym, dynsym.len(), 2, 24), // .dynsym -> .dynstr
+            (9, 3, 0, off_dynstr, dynstr.len(), 0, 0),   // .dynstr
+            (17, 4, 0, off_rela, rela.len(), 1, 24),     // .rela.dyn -> .dynsym
+            (27, 3, 0, off_shstr, shstrtab.len(), 0, 0), // .shstrtab
+            (37, 1, TARGET_GOT_SLOT, got_off, 8, 0, 8),  // .got
         ];
-        for (i, (name, kind, off, size, link, entsize)) in shdrs.into_iter().enumerate() {
+        for (i, (name, kind, addr, off, size, link, entsize)) in shdrs.into_iter().enumerate() {
             let sh = shoff + (i + 1) * 64;
             w32(&mut d, sh, name);
             w32(&mut d, sh + 4, kind);
+            w64(&mut d, sh + 16, addr);
             w64(&mut d, sh + 24, off as u64);
             w64(&mut d, sh + 32, size as u64);
             w32(&mut d, sh + 40, link);
@@ -4740,7 +4794,7 @@ mod tests {
         }
         w64(&mut d, 0x28, shoff as u64); // e_shoff
         w16(&mut d, 0x3a, 64); // e_shentsize
-        w16(&mut d, 0x3c, 5); // e_shnum
+        w16(&mut d, 0x3c, 6); // e_shnum
         w16(&mut d, 0x3e, 4); // e_shstrndx
         d
     }
@@ -4749,6 +4803,12 @@ mod tests {
     /// (`mov rax, [rip + name@GOTPCREL]`), `name` being left undefined for the
     /// target to provide -- an `extern` static, as rustc compiles one.
     fn build_rlib_got_extern(name: &str) -> Vec<u8> {
+        build_rlib_got_extern_typed(name, object::elf::R_X86_64_REX_GOTPCRELX)
+    }
+
+    /// [`build_rlib_got_extern`] with the GOT-style relocation of type
+    /// `r_type`.
+    fn build_rlib_got_extern_typed(name: &str, r_type: RelocationType) -> Vec<u8> {
         use object::write::{Object, Relocation, Symbol, SymbolSection as WSection};
         use object::{
             Architecture, BinaryFormat, Endianness, RelocationFlags, SectionKind, SymbolFlags,
@@ -4775,11 +4835,57 @@ mod tests {
                 offset: 3,
                 symbol: sym,
                 addend: -4,
-                flags: RelocationFlags::Elf { r_type: object::elf::R_X86_64_REX_GOTPCRELX },
+                flags: RelocationFlags::Elf { r_type },
             },
         )
         .unwrap();
         ar_wrap("splice.o", &obj.write().unwrap())
+    }
+
+    /// A GOT reference that cannot be relaxed, in a position-independent
+    /// target, loads through the slot the target's own `.got` has for the
+    /// same address: the one the loader fills with the load base plus that
+    /// address (an `R_*_RELATIVE`, since the target's own global cannot be
+    /// preempted and so gets no `GLOB_DAT`).
+    ///
+    /// 32-bit ARM has no relaxable GOT form at all -- rustc's PIC code reaches
+    /// every `extern` static with an `R_ARM_GOT_PREL` literal and a
+    /// `ldr rN, [pc, rN]` elsewhere -- so a splice in an ARM PIE (every
+    /// Android binary) could not touch a single global of the target. A plain
+    /// `GOTPCREL` on x86-64 is the same case, and is what is built here.
+    ///
+    /// Only `.got` counts. The same relocated value in a data word is an
+    /// initialized pointer variable, which the program may later point
+    /// elsewhere, and loading through it would follow it there.
+    #[test]
+    fn test_link_rlib_loads_through_a_relative_slot_of_the_targets_got() {
+        use goblin::elf::dynamic::DT_RELA;
+        let counter = TARGET_BASE + 0x1900;
+        let (relative, _) = dyn_types(false);
+        let rlib = build_rlib_got_extern_typed("counter", object::elf::R_X86_64_GOTPCREL);
+        let target = |slot: u64, value: u64| {
+            let pie = with_dynamic(crafted_pie_target(), DT_RELA, &[(slot, relative, value)], &[]);
+            with_target_tables(pie, "counter", Some(counter), false)
+        };
+
+        let (bin, applied) = run_link_on(&target(TARGET_GOT_SLOT, counter), "rlib_own_got", &rlib);
+        assert_eq!(applied.len(), 1);
+        let d = bin.data();
+        assert_eq!(&d[0x1000..0x1003], &[0x48, 0x8b, 0x05], "not a load through a slot");
+        let disp = i32::from_le_bytes(d[0x1003..0x1007].try_into().unwrap());
+        let slot = (SPLICE_VA as i64 + 7 + disp as i64) as u64;
+        assert_eq!(slot, TARGET_GOT_SLOT, "load does not use the target's slot");
+
+        // A slot holding some other address is no use, and neither is the
+        // right address relocated outside `.got`.
+        for (tag, slot, value) in [
+            ("rlib_own_got_other", TARGET_GOT_SLOT, counter + 8),
+            ("rlib_own_got_data", TARGET_GOT_SLOT + 0x40, counter),
+        ] {
+            let msg = link_err_on(&target(slot, value), tag, &rlib);
+            assert!(msg.contains("GOT slot resplice synthesizes"), "{tag}: message was {msg:?}");
+            assert!(msg.contains("`.got` has no slot"), "{tag}: message was {msg:?}");
+        }
     }
 
     /// A GOT reference to a global the target reaches through a GOT slot of

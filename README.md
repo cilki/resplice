@@ -510,7 +510,12 @@ link-time value, and whether that survives depends on what the reference holds:
   it exports or imports. The splice loads through that slot too, so it sees
   whichever definition the loader picked, such as the executable's copy of a
   library global, and it can reach a global the target only imports, like
-  `stdout`.
+  `stdout`. A GOT load that cannot be turned PC-relative — every one on 32-bit
+  ARM, where it is a literal-pool word added to the PC by an `ldr` elsewhere in
+  the function — goes through the slot the target's `.got` has for the same
+  global (an `R_*_RELATIVE` the loader fills with its address), which it has
+  when its own code loads that global through the GOT too; a global it has no
+  such slot for is refused.
 
   ```rust
   unsafe extern "C" { static mut counter: i32; } // defined by the target

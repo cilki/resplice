@@ -1996,6 +1996,58 @@ impl Binary {
         Ok(found)
     }
 
+    /// The target's `.got` slots that the dynamic loader fills with the load
+    /// base plus a link-time address, keyed by that address: for each, the
+    /// address of a slot that holds it at run time.
+    ///
+    /// This is the GOT a position-independent target has for its *own*
+    /// symbols. Code that reaches a global through the GOT gets a slot per
+    /// global, and when the global cannot be preempted the static linker
+    /// fills that slot with an `R_*_RELATIVE` relocation rather than a
+    /// `GLOB_DAT` against the name (which is why
+    /// [`TargetSymbols::got_slot`] does not see it). A splice reference that
+    /// has to load through a slot, and cannot be relaxed into a PC-relative
+    /// form, can use one of these: the loader keeps it correct wherever the
+    /// image lands.
+    ///
+    /// Only `.got` is read. A relocated word elsewhere -- an initialized
+    /// pointer variable in `.data` -- holds the same value at startup, but the
+    /// program is free to store something else there later. A target without
+    /// section headers has no `.got` to find, and gets an empty map.
+    pub fn relative_got_slots(&self) -> Result<HashMap<u64, u64>> {
+        let mut found = HashMap::new();
+        let Ok(shdrs) = self.section_headers() else {
+            return Ok(found);
+        };
+        let Some(got) = self.section_by_name(&shdrs, ".got") else {
+            return Ok(found);
+        };
+        let range = (got.sh_addr, got.sh_addr.saturating_add(got.sh_size));
+        let phdrs = self.program_headers()?;
+        let word = self.class().word;
+        for slot in self.loader_slots(&[range])? {
+            // A word straddling the end of the section is not a slot of it.
+            if slot.addr < range.0 || slot.addr.saturating_add(word as u64) > range.1 {
+                continue;
+            }
+            let at = match slot.fill {
+                LoaderFill::BasePlusAddend { addend_off } => Some(addend_off),
+                LoaderFill::BasePlusContents => {
+                    self.translate(&phdrs, slot.addr, word as u64, false).ok()
+                }
+                LoaderFill::Other => None,
+            };
+            let Some(value) = at
+                .filter(|&off| off.checked_add(word).is_some_and(|end| end <= self.data.len()))
+                .map(|off| self.endian.read_uint(&self.data, off, word))
+            else {
+                continue;
+            };
+            found.entry(value).or_insert(slot.addr);
+        }
+        Ok(found)
+    }
+
     /// Verify that `[base, base + len)` does not collide with the target's own
     /// image, so the injected segment adds a mapping instead of replacing one.
     ///
